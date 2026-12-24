@@ -1,0 +1,1470 @@
+//! Minimal YouTube InnerTube (`youtubei/v1`) client.
+//!
+//! Finds recordings (search), says what they are (queue), suggests more of them
+//! (next) and extracts a direct audio stream (player), without an account.
+//!
+//! Search results and radio songs name their video. A track from the Deezer
+//! catalog does not, and gets one as follows:
+//! 1. Search YouTube Music songs by artist, title, version and duration.
+//!    Fall back to ranked WEB videos when the catalog has no suitable match.
+//! 2. Select a supported audio-only stream with a usable HTTPS URL.
+//! 3. Check once per anonymous session that the CDN serves whole files to it.
+//! 4. Report missing formats or service restrictions without loading video.
+
+use crate::http3::{self, Http3, Reply};
+use anyhow::{Context, Result, bail};
+use reqwest::{StatusCode, header};
+use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const YTI_HOST: &str = "https://www.youtube.com";
+const YTI_DOMAIN: &str = "www.youtube.com";
+const MUSIC_HOST: &str = "https://music.youtube.com";
+const MUSIC_CLIENT_VERSION: &str = "1.20250101.01.00";
+
+// ---- InnerTube clients ---------------------------------------------------
+
+// Restrict the large search response to the song metadata used below.
+const MUSIC_FIELDS: &str = concat!(
+    "contents/tabbedSearchResultsRenderer/tabs/tabRenderer/content/sectionListRenderer/",
+    "contents/musicShelfRenderer/contents/musicResponsiveListItemRenderer(",
+    "playlistItemData/videoId,flexColumns/musicResponsiveListItemFlexColumnRenderer/",
+    "text/runs(text,navigationEndpoint/watchEndpoint/videoId))"
+);
+
+const VIDEO_FIELDS: &str = concat!(
+    "contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer/",
+    "contents/itemSectionRenderer/contents/videoRenderer(videoId,title/runs/text,",
+    "ownerText/runs/text,ownerBadges/metadataBadgeRenderer/style,lengthText/simpleText)"
+);
+
+/// What the app shows of a song in a YouTube Music queue.
+macro_rules! queue_song {
+    () => {
+        concat!(
+            "playlistPanelVideoRenderer(title/runs/text,shortBylineText/runs/text,",
+            "longBylineText/runs/text,thumbnail/thumbnails(url,width),",
+            "lengthText/runs/text,videoId,selected,navigationEndpoint/watchEndpoint/",
+            "watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType)"
+        )
+    };
+}
+
+// Request the same queue shown on Music's "Up next" tab, omitting menus,
+// tracking data, lyrics and the duplicate music-video counterparts.
+const QUEUE_FIELDS: &str = concat!(
+    "contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/",
+    "watchNextTabbedResultsRenderer/tabs/tabRenderer/content/musicQueueRenderer/",
+    "content/playlistPanelRenderer/contents(",
+    queue_song!(),
+    ",playlistPanelVideoWrapperRenderer/primaryRenderer/",
+    queue_song!(),
+    ")"
+);
+
+const DESCRIBE_FIELDS: &str = concat!(
+    "queueDatas/content(",
+    queue_song!(),
+    ",playlistPanelVideoWrapperRenderer/primaryRenderer/",
+    queue_song!(),
+    ")"
+);
+
+/// How YouTube Music marks a released song, a music video, and what else the
+/// artist or label published, such as a whole concert. The rest are uploads by
+/// others, including lessons, reactions and karaoke, and podcasts.
+const MUSIC_TYPES: [&str; 3] = [
+    "MUSIC_VIDEO_TYPE_ATV",
+    "MUSIC_VIDEO_TYPE_OMV",
+    "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC",
+];
+
+/// A recording selected by YouTube Music, in the service's queue order.
+/// Use this video ID directly, without searching the catalog again by title.
+#[derive(Debug, Clone)]
+pub struct Recommendation {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    /// Empty for videos.
+    pub album: String,
+    pub duration_secs: u32,
+    pub cover: Option<String>,
+}
+
+/// Language and country. The listener's decide what comes first, and in
+/// English the names of generated channels are known.
+type Locale = (&'static str, &'static str);
+const LISTENER: Locale = ("pt", "BR");
+const ENGLISH: Locale = ("en", "US");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchKind {
+    Songs,
+    Videos,
+}
+
+const WEB_CLIENT_NAME: &str = "WEB";
+const WEB_CLIENT_VERSION: &str = "2.20250101.00.00";
+
+/// The whole answer also describes every video format and the page's ads.
+const PLAYER_FIELDS: &str = concat!(
+    "playabilityStatus(status,reason),",
+    "streamingData/adaptiveFormats(url,mimeType,bitrate,contentLength,isDrc,audioTrack)"
+);
+
+/// Identity sent to `/player`. Most official apps now get URLs that stop
+/// after the first megabyte unless the device proves its integrity. These
+/// are the ones still served whole files, as tracked by yt-dlp.
+struct PlayerClient {
+    id: &'static str,
+    name: &'static str,
+    version: &'static str,
+    model: &'static str,
+    os: (&'static str, &'static str),
+    user_agent: &'static str,
+}
+
+/// Offers Opus. Only answers to a session.
+const VISION: PlayerClient = PlayerClient {
+    id: "101",
+    name: "VISIONOS",
+    version: "1.02",
+    model: "RealityDevice17,1",
+    os: ("visionOS", "26.5.23O471"),
+    user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 \
+                 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+};
+
+/// Offers only AAC, but needs no session.
+const PRODUCER: PlayerClient = PlayerClient {
+    id: "92",
+    name: "IOS_PRODUCER",
+    version: "0.147.945",
+    model: "iPhone16,2",
+    os: ("iPhone", "18.3.2.22D82"),
+    user_agent: "com.google.ios.youtubeproducer/0.147.945 \
+                 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+};
+
+/// A shorter file proves nothing: distrusted sessions get ~900 KB of any song.
+const MIN_PROOF: u64 = 3 * 512 * 1024;
+/// About one session in five is distrusted from the start.
+const SESSION_ATTEMPTS: usize = 4;
+
+#[derive(Debug, thiserror::Error)]
+pub enum AudioUnavailable {
+    #[error("YouTube LOGIN_REQUIRED")]
+    LoginRequired,
+    /// YouTube distrusts the address the request came from.
+    #[error("YouTube LOGIN_REQUIRED: verification requested")]
+    VerificationRequired,
+    #[error("YouTube HTTP 429")]
+    RateLimited(Duration),
+    #[error("No compatible full audio stream")]
+    NoAudio,
+    #[error("YouTube refused playback: {0}")]
+    Refused(String),
+    #[error("the tunnel did not connect")]
+    TunnelDown,
+}
+
+/// An anonymous visitor. YouTube decides whether to trust each one when it is
+/// created, and the decision holds for every song.
+#[derive(Clone)]
+struct Session {
+    visitor: Arc<str>,
+    trusted: bool,
+}
+
+/// How song requests reach YouTube.
+enum Link {
+    Tcp(reqwest::Client),
+    Quic(http3::Connection),
+}
+
+impl Link {
+    async fn post(
+        &self,
+        url: &str,
+        headers: &[(&'static str, &str)],
+        body: &Value,
+    ) -> Result<Reply> {
+        let body = serde_json::to_vec(body)?;
+        let http = match self {
+            Self::Tcp(http) => http,
+            Self::Quic(connection) => return connection.post(url, headers, body).await,
+        };
+        let mut request = http
+            .post(url)
+            .timeout(Duration::from_secs(12))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = request.send().await?;
+        Ok(Reply {
+            status: response.status(),
+            headers: response.headers().clone(),
+            body: response.bytes().await?.into(),
+        })
+    }
+}
+
+fn decode(reply: &Reply) -> Result<Value> {
+    anyhow::ensure!(reply.status.is_success(), "HTTP {}", reply.status);
+    Ok(serde_json::from_slice(&reply.body)?)
+}
+
+/// Thin wrapper around a shared [`reqwest::Client`] that speaks InnerTube.
+#[derive(Clone)]
+pub struct Innertube {
+    http: reqwest::Client,
+    /// For song requests. Nothing else gets refused over TCP.
+    http3: Option<Http3>,
+    session: Arc<Mutex<Option<Session>>>,
+}
+
+impl Innertube {
+    pub fn new(http: reqwest::Client) -> Self {
+        Self {
+            http,
+            http3: None,
+            session: Arc::default(),
+        }
+    }
+
+    /// Request songs over [HTTP/3](crate::http3).
+    pub fn over_http3(http: reqwest::Client) -> Result<Self> {
+        Ok(Self {
+            http3: Some(Http3::new()?),
+            ..Self::new(http)
+        })
+    }
+
+    /// Anonymous, song-seeded radio. The server may vary its choices on
+    /// every call. A missing queue is an error, never a title-search fallback.
+    pub async fn recommendations(&self, video_id: &str) -> Result<Vec<Recommendation>> {
+        anyhow::ensure!(valid_video_id(video_id), "invalid YouTube Music seed");
+        let (language, country) = LISTENER;
+        let body = json!({
+            "context": {"client": {
+                "clientName": "WEB_REMIX", "clientVersion": MUSIC_CLIENT_VERSION,
+                "hl": language, "gl": country
+            }},
+            "videoId": video_id,
+            "playlistId": format!("RDAMVM{video_id}"),
+            "isAudioOnly": true,
+            "enablePersistentPlaylistPanel": true,
+            "tunerSettingValue": "AUTOMIX_SETTING_NORMAL"
+        });
+        let response: Value = self
+            .http
+            .post(format!("{MUSIC_HOST}/youtubei/v1/next?prettyPrint=false"))
+            .query(&[("fields", QUEUE_FIELDS)])
+            .json(&body)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .context("request YouTube Music recommendations")?
+            .error_for_status()
+            .context("YouTube Music recommendations unavailable")?
+            .json()
+            .await
+            .context("decode YouTube Music queue")?;
+        let tracks = parse_recommendations(&response, video_id)?;
+        log::info!(
+            "YouTube Music radio {video_id}: {} recommendations, next '{}' by '{}' ({})",
+            tracks.len(),
+            tracks[0].title,
+            tracks[0].artist,
+            tracks[0].video_id
+        );
+        Ok(tracks)
+    }
+
+    /// Prefer a song released by the requested artist. A platform-wide
+    /// video search also includes concerts, covers and unrelated uploads.
+    pub async fn match_track(
+        &self,
+        artist: &str,
+        title: &str,
+        duration_secs: u32,
+    ) -> Result<String> {
+        let query = format!("{artist} {title}");
+        let target = TrackMatch::new(artist, title, duration_secs);
+        for kind in [SearchKind::Songs, SearchKind::Videos] {
+            let response = match self.search(&query, kind, ENGLISH).await {
+                Ok(response) => response,
+                Err(e) if kind == SearchKind::Songs => {
+                    log::debug!("YouTube Music search failed: {e:#}");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(best) = target.best(&response, kind) {
+                log::info!(
+                    "yt match '{query}' → '{}' [{}] ({}s, {kind:?}, id={})",
+                    best.title,
+                    best.channel,
+                    best.duration_secs.unwrap_or(0),
+                    best.video_id
+                );
+                return Ok(best.video_id.to_owned());
+            }
+        }
+        bail!("no matching recording for '{query}'")
+    }
+
+    /// The videos for a query, best match first.
+    pub async fn find(&self, query: &str, kind: SearchKind) -> Result<Vec<String>> {
+        let response = self.search(query, kind, LISTENER).await?;
+        Ok(collect_candidates(&response, kind)
+            .into_iter()
+            .map(|candidate| candidate.video_id.to_owned())
+            .filter(|id| valid_video_id(id))
+            .collect())
+    }
+
+    /// The names of videos, in their order, and whether YouTube Music lists
+    /// them as music. Leaves out what cannot be played there.
+    pub async fn describe(&self, ids: &[String]) -> Result<Vec<(bool, Recommendation)>> {
+        let (language, country) = LISTENER;
+        let body = json!({
+            "context": {"client": {
+                "clientName": "WEB_REMIX", "clientVersion": MUSIC_CLIENT_VERSION,
+                "hl": language, "gl": country
+            }},
+            "videoIds": ids
+        });
+        let response: Value = self
+            .http
+            .post(format!(
+                "{MUSIC_HOST}/youtubei/v1/music/get_queue?prettyPrint=false"
+            ))
+            .query(&[("fields", DESCRIBE_FIELDS)])
+            .json(&body)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .context("POST /youtubei/v1/music/get_queue")?
+            .error_for_status()
+            .context("YouTube Music queue unavailable")?
+            .json()
+            .await
+            .context("decode YouTube Music queue")?;
+        Ok(parse_descriptions(&response))
+    }
+
+    async fn search(
+        &self,
+        query: &str,
+        kind: SearchKind,
+        (language, country): Locale,
+    ) -> Result<Value> {
+        let (host, client, version, filter, fields) = match kind {
+            SearchKind::Songs => (
+                MUSIC_HOST,
+                "WEB_REMIX",
+                MUSIC_CLIENT_VERSION,
+                "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D",
+                MUSIC_FIELDS,
+            ),
+            SearchKind::Videos => (
+                YTI_HOST,
+                WEB_CLIENT_NAME,
+                WEB_CLIENT_VERSION,
+                "EgIQAQ%3D%3D",
+                VIDEO_FIELDS,
+            ),
+        };
+        let body = json!({
+            "context": {"client": {
+                "clientName": client, "clientVersion": version,
+                "hl": language, "gl": country
+            }},
+            "query": query,
+            "params": filter
+        });
+        self.http
+            .post(format!("{host}/youtubei/v1/search?prettyPrint=false"))
+            .query(&[("fields", fields)])
+            .json(&body)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .context("POST /youtubei/v1/search")?
+            .error_for_status()
+            .context("search non-2xx")?
+            .json()
+            .await
+            .context("decode /search response")
+    }
+
+    /// Select only a directly available audio format supported by the decoder.
+    pub async fn audio_stream(&self, video_id: &str) -> Result<AudioStream> {
+        let link = match &self.http3 {
+            Some(http3) => Link::Quic(http3.connect(YTI_DOMAIN).await?),
+            None => Link::Tcp(self.http.clone()),
+        };
+        let error = match self.opus_stream(&link, video_id).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => e,
+        };
+        // Another identity cannot cure a rate limit or a missing connection.
+        match error.downcast_ref() {
+            None | Some(AudioUnavailable::RateLimited(_)) => return Err(error),
+            Some(reason) => log::info!("{video_id}: {reason}, trying AAC"),
+        }
+        match self.player(&link, &PRODUCER, video_id, None).await {
+            Ok(response) => self
+                .stream_from(&response, video_id, None)
+                .map_err(|_| error),
+            Err(_) => Err(error),
+        }
+    }
+
+    /// Find a session that the CDN trusts and keep it for the next songs.
+    async fn opus_stream(&self, link: &Link, video_id: &str) -> Result<AudioStream> {
+        for _ in 0..SESSION_ATTEMPTS {
+            let session = self.session(link).await?;
+            let response = self
+                .player(link, &VISION, video_id, Some(&session.visitor))
+                .await?;
+            let stream = self.stream_from(&response, video_id, Some(&session.visitor))?;
+            if session.trusted || self.serves_whole_file(&stream).await? {
+                if stream.content_length > MIN_PROOF
+                    && let Some(current) = &mut *self.session.lock().unwrap()
+                    && current.visitor == session.visitor
+                {
+                    current.trusted = true;
+                }
+                return Ok(stream);
+            }
+            log::info!("YouTube distrusts this session, starting another");
+            self.distrust(&stream);
+        }
+        Err(AudioUnavailable::VerificationRequired.into())
+    }
+
+    /// A distrusted session plays the beginning and then gets 403 for every
+    /// later byte, which ends the song early and breaks any forward seek.
+    async fn serves_whole_file(&self, stream: &AudioStream) -> Result<bool> {
+        let last = stream.content_length.saturating_sub(1);
+        let response = self
+            .http
+            .get(&stream.url)
+            .header(header::RANGE, format!("bytes={last}-{last}"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("check audio stream")?;
+        Ok(response.status() == StatusCode::PARTIAL_CONTENT)
+    }
+
+    /// Do not use the session behind a stream that the CDN refused again.
+    pub(crate) fn distrust(&self, stream: &AudioStream) {
+        let mut session = self.session.lock().unwrap();
+        if session.as_ref().map(|s| &s.visitor) == stream.session.as_ref() {
+            *session = None;
+        }
+    }
+
+    async fn session(&self, link: &Link) -> Result<Session> {
+        if let Some(session) = self.session.lock().unwrap().clone() {
+            return Ok(session);
+        }
+        let body = json!({"context": {"client": {
+            "clientName": WEB_CLIENT_NAME, "clientVersion": WEB_CLIENT_VERSION,
+            "hl": "en", "gl": "US"
+        }}});
+        let url = format!("{YTI_HOST}/youtubei/v1/visitor_id?prettyPrint=false");
+        let reply = link.post(&url, &[], &body).await;
+        let response = reply
+            .and_then(|reply| decode(&reply))
+            .context("POST /youtubei/v1/visitor_id")?;
+        let visitor = response
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .context("YouTube returned no visitor")?;
+        let session = Session {
+            visitor: visitor.into(),
+            trusted: false,
+        };
+        *self.session.lock().unwrap() = Some(session.clone());
+        Ok(session)
+    }
+
+    async fn player(
+        &self,
+        link: &Link,
+        client: &PlayerClient,
+        video_id: &str,
+        visitor: Option<&str>,
+    ) -> Result<Value> {
+        let mut context = json!({
+            "clientName": client.name,
+            "clientVersion": client.version,
+            "deviceMake": "Apple",
+            "deviceModel": client.model,
+            "osName": client.os.0,
+            "osVersion": client.os.1,
+            "userAgent": client.user_agent,
+            "hl": "en",
+            "gl": "US",
+        });
+        let mut headers = vec![
+            ("user-agent", client.user_agent),
+            ("x-youtube-client-name", client.id),
+            ("x-youtube-client-version", client.version),
+        ];
+        if let Some(visitor) = visitor {
+            context["visitorData"] = visitor.into();
+            headers.push(("x-goog-visitor-id", visitor));
+        }
+        let url = format!("{YTI_HOST}/youtubei/v1/player?prettyPrint=false&fields={PLAYER_FIELDS}");
+        let body = json!({
+            "context": {"client": context},
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+        let reply = link
+            .post(&url, &headers, &body)
+            .await
+            .context("POST /youtubei/v1/player")?;
+        let status = reply.status;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let delay = reply
+                .headers
+                .get(header::RETRY_AFTER)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(300);
+            return Err(AudioUnavailable::RateLimited(Duration::from_secs(delay)).into());
+        }
+        if status.is_client_error() {
+            return Err(AudioUnavailable::Refused(format!("HTTP {status}")).into());
+        }
+        let response = decode(&reply).context("/player response")?;
+        check_playability(&response)?;
+        Ok(response)
+    }
+
+    fn stream_from(
+        &self,
+        response: &Value,
+        video_id: &str,
+        visitor: Option<&Arc<str>>,
+    ) -> Result<AudioStream> {
+        let format = pick_audio_format(response).ok_or(AudioUnavailable::NoAudio)?;
+        Ok(AudioStream {
+            url: format.url.to_owned(),
+            content_length: format.content_length,
+            bitrate: format.bitrate,
+            mime: format.mime.to_owned(),
+            video_id: video_id.to_owned(),
+            http: self.http.clone(),
+            session: visitor.cloned(),
+        })
+    }
+}
+
+fn check_playability(response: &Value) -> Result<()> {
+    let field = |name| {
+        response
+            .pointer(&format!("/playabilityStatus/{name}"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let (status, reason) = (field("status"), field("reason"));
+    if status == "OK" {
+        return Ok(());
+    }
+    Err(if reason.to_ascii_lowercase().contains("not a bot") {
+        AudioUnavailable::VerificationRequired
+    } else if status == "LOGIN_REQUIRED" {
+        AudioUnavailable::LoginRequired
+    } else {
+        AudioUnavailable::Refused(format!("{status} ({reason})"))
+    }
+    .into())
+}
+
+/// Direct audio URL and stream metadata selected from `/player`.
+#[derive(Debug, Clone)]
+pub struct AudioStream {
+    pub url: String,
+    pub content_length: u64,
+    pub bitrate: u64,
+    pub mime: String,
+    pub video_id: String,
+    /// The URL names the address that asked for it. Nobody checks that today,
+    /// but fetch the audio from there all the same.
+    pub http: reqwest::Client,
+    pub(crate) session: Option<Arc<str>>,
+}
+
+/// Borrow the response strings unless a field is split across multiple runs.
+#[derive(Debug)]
+struct Candidate<'a> {
+    video_id: &'a str,
+    title: Cow<'a, str>,
+    channel: Cow<'a, str>,
+    album: Option<&'a str>,
+    duration_secs: Option<u32>,
+    verified_artist: bool,
+}
+
+fn join_runs(runs: &[Value]) -> Option<Cow<'_, str>> {
+    let mut texts = runs.iter().filter_map(|r| r.get("text")?.as_str());
+    let mut result = Cow::Borrowed(texts.next()?);
+    for text in texts {
+        result.to_mut().push_str(text);
+    }
+    Some(result)
+}
+
+fn text_of(v: &Value) -> Option<Cow<'_, str>> {
+    if let Some(text) = v.get("simpleText").and_then(Value::as_str) {
+        return Some(Cow::Borrowed(text));
+    }
+    join_runs(v.get("runs")?.as_array()?)
+}
+
+fn parse_length(s: &str) -> Option<u32> {
+    s.split(':').try_fold(0u32, |total, part| {
+        total
+            .checked_mul(60)?
+            .checked_add(part.trim().parse().ok()?)
+    })
+}
+
+fn valid_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn queue_video(item: &Value) -> Option<&Value> {
+    item.get("playlistPanelVideoRenderer").or_else(|| {
+        item.pointer(
+            "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
+        )
+    })
+}
+
+fn parse_recommendations(response: &Value, seed: &str) -> Result<Vec<Recommendation>> {
+    let items = response.pointer(concat!(
+        "/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/",
+        "watchNextTabbedResultsRenderer/tabs"
+    ))
+    .and_then(Value::as_array)
+    .and_then(|tabs| tabs.iter().find_map(|tab| {
+        tab.pointer("/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents")
+            .and_then(Value::as_array)
+    }))
+    .context("YouTube Music returned no radio queue")?;
+
+    // If the service supplied history, only the items after the selected
+    // entry are recommendations. The selected cut can differ from the seed.
+    let start = items
+        .iter()
+        .position(|item| {
+            queue_video(item)
+                .and_then(|r| r.get("selected"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        })
+        .map_or(0, |index| index + 1);
+    let mut seen = std::collections::HashSet::from([seed.to_owned()]);
+    let tracks: Vec<_> = items[start..]
+        .iter()
+        .filter_map(queue_video)
+        .filter_map(queue_song)
+        .filter(|song| seen.insert(song.video_id.clone()))
+        .collect();
+    anyhow::ensure!(
+        !tracks.is_empty(),
+        "YouTube Music returned no upcoming songs"
+    );
+    Ok(tracks)
+}
+
+fn parse_descriptions(response: &Value) -> Vec<(bool, Recommendation)> {
+    let items = response.get("queueDatas").and_then(Value::as_array);
+    items
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let video = queue_video(item.get("content")?)?;
+            let kind = video
+                .pointer(concat!(
+                    "/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/",
+                    "watchEndpointMusicConfig/musicVideoType"
+                ))
+                .and_then(Value::as_str);
+            let is_music = kind.is_some_and(|kind| MUSIC_TYPES.contains(&kind));
+            Some((is_music, queue_song(video)?))
+        })
+        .collect()
+}
+
+fn queue_song(r: &Value) -> Option<Recommendation> {
+    let id = r.get("videoId")?.as_str().filter(|id| valid_video_id(id))?;
+    let title = text_of(r.get("title")?)?;
+    let artist = text_of(r.get("shortBylineText")?)?;
+    let duration_secs = parse_length(&text_of(r.get("lengthText")?)?)?;
+    if title.trim().is_empty() || artist.trim().is_empty() || duration_secs == 0 {
+        return None;
+    }
+    let cover = r
+        .pointer("/thumbnail/thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|images| {
+            images
+                .iter()
+                .filter_map(|image| {
+                    let url = image.get("url")?.as_str()?;
+                    let width = image.get("width").and_then(Value::as_u64).unwrap_or(0);
+                    url.starts_with("https://").then_some((url, width))
+                })
+                .min_by_key(|(_, width)| width.abs_diff(300))
+        })
+        .map(|(url, _)| url.to_owned());
+    // Songs say "Artist • Album • Year", videos "Artist • 34 mi de
+    // visualizações • 104 mil marcações".
+    let long = r
+        .get("longBylineText")
+        .and_then(text_of)
+        .unwrap_or_default();
+    let details: Vec<_> = long.split(" • ").collect();
+    let album = match details.as_slice() {
+        [_, album, year] if year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()) => *album,
+        _ => "",
+    };
+    Some(Recommendation {
+        video_id: id.to_owned(),
+        title: title.into_owned(),
+        artist: artist.into_owned(),
+        album: album.to_owned(),
+        duration_secs,
+        cover,
+    })
+}
+
+fn song_candidate(r: &Value) -> Option<Candidate<'_>> {
+    let columns = r.get("flexColumns")?.as_array()?;
+    let runs = |i: usize| {
+        columns
+            .get(i)?
+            .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")?
+            .as_array()
+    };
+    let title = runs(0)?;
+    // The subtitle groups are artists (possibly several), album and m:ss.
+    let metadata = runs(1)?;
+    let mut groups = metadata.split(|run| {
+        run.get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim() == "•")
+    });
+    let artists = groups.next()?;
+    let album = groups.next()?.first()?.get("text")?.as_str()?;
+    let length = metadata.last()?.get("text")?.as_str()?;
+    Some(Candidate {
+        video_id: r
+            .pointer("/playlistItemData/videoId")
+            .or_else(|| {
+                title
+                    .first()?
+                    .pointer("/navigationEndpoint/watchEndpoint/videoId")
+            })?
+            .as_str()?,
+        title: join_runs(title)?,
+        channel: join_runs(artists)?,
+        album: Some(album),
+        duration_secs: parse_length(length),
+        verified_artist: false,
+    })
+}
+
+fn video_candidate(r: &Value) -> Option<Candidate<'_>> {
+    Some(Candidate {
+        video_id: r.get("videoId")?.as_str()?,
+        title: text_of(r.get("title")?)?,
+        channel: r.get("ownerText").and_then(text_of).unwrap_or_default(),
+        album: None,
+        duration_secs: r
+            .get("lengthText")
+            .and_then(text_of)
+            .as_deref()
+            .and_then(parse_length),
+        verified_artist: r
+            .get("ownerBadges")
+            .and_then(Value::as_array)
+            .is_some_and(|badges| {
+                badges.iter().any(|b| {
+                    b.pointer("/metadataBadgeRenderer/style")
+                        .and_then(Value::as_str)
+                        == Some("BADGE_STYLE_TYPE_VERIFIED_ARTIST")
+                })
+            }),
+    })
+}
+
+fn collect_candidates(root: &Value, kind: SearchKind) -> Vec<Candidate<'_>> {
+    fn walk<'a>(v: &'a Value, kind: SearchKind, out: &mut Vec<Candidate<'a>>) {
+        match v {
+            Value::Object(map) => {
+                let key = match kind {
+                    SearchKind::Songs => "musicResponsiveListItemRenderer",
+                    SearchKind::Videos => "videoRenderer",
+                };
+                if let Some(r) = map.get(key) {
+                    let candidate = match kind {
+                        SearchKind::Songs => song_candidate(r),
+                        SearchKind::Videos => video_candidate(r),
+                    };
+                    out.extend(candidate);
+                } else {
+                    for child in map.values() {
+                        walk(child, kind, out);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    walk(child, kind, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, kind, &mut out);
+    out
+}
+
+pub(crate) fn normalize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars().flat_map(char::to_lowercase) {
+        let folded = match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            '\'' | '’' | '\u{0300}'..='\u{036f}' => continue,
+            _ => c,
+        };
+        if folded.is_alphanumeric() {
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(folded);
+        } else {
+            space = !out.is_empty();
+        }
+    }
+    out
+}
+
+/// Require complete words. "Alive" and "Olive" are not live versions.
+fn split_phrase<'a>(text: &'a str, pattern: &str) -> Option<(&'a str, &'a str)> {
+    if pattern.is_empty() {
+        return None;
+    }
+    let (i, _) = text.match_indices(pattern).find(|&(i, _)| {
+        (i == 0 || text.as_bytes()[i - 1] == b' ')
+            && text
+                .as_bytes()
+                .get(i + pattern.len())
+                .is_none_or(|&c| c == b' ')
+    })?;
+    Some((text[..i].trim_end(), text[i + pattern.len()..].trim_start()))
+}
+
+pub(crate) fn phrase(text: &str, pattern: &str) -> bool {
+    split_phrase(text, pattern).is_some()
+}
+
+/// Whether normalized text names a concert.
+fn live_marker(text: &str) -> bool {
+    [
+        "ao vivo",
+        "en vivo",
+        "live",
+        "in concert",
+        "em concerto",
+        "unplugged",
+        "concert",
+        "tour",
+    ]
+    .iter()
+    .any(|marker| phrase(text, marker))
+}
+
+struct TrackMatch {
+    artist: String,
+    title: String,
+    duration_secs: u32,
+    live: bool,
+}
+
+impl TrackMatch {
+    fn new(artist: &str, title: &str, duration_secs: u32) -> Self {
+        let title = normalize(title);
+        let live = title.ends_with(" live")
+            || [
+                "ao vivo",
+                "en vivo",
+                "live at",
+                "live in",
+                "live from",
+                "live on",
+                "live version",
+                "live session",
+                "unplugged",
+                "in concert",
+            ]
+            .iter()
+            .any(|marker| phrase(&title, marker));
+        Self {
+            artist: normalize(artist),
+            title,
+            duration_secs,
+            live,
+        }
+    }
+
+    fn best<'a>(&self, response: &'a Value, kind: SearchKind) -> Option<Candidate<'a>> {
+        collect_candidates(response, kind)
+            .into_iter()
+            // Keep the search engine's original order on equal scores.
+            .rev()
+            .filter_map(|c| self.score(&c, kind).map(|score| (score, c)))
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, candidate)| candidate)
+    }
+
+    fn score(&self, c: &Candidate<'_>, kind: SearchKind) -> Option<i32> {
+        let title = normalize(&c.title);
+        let channel = normalize(&c.channel);
+        let is_song = kind == SearchKind::Songs;
+        // The artist may appear only in the credits on YouTube Music.
+        let base_title = self.title.split(" feat ").next().unwrap_or_default();
+        let (prefix, suffix) = split_phrase(&title, base_title)?;
+        if is_song
+            && (!prefix.is_empty()
+                || !(suffix.is_empty()
+                    || suffix.starts_with("feat ")
+                    || suffix.starts_with("ft ")
+                    || suffix.starts_with("with ")
+                    || suffix.starts_with("remaster")))
+        {
+            return None;
+        }
+        let artist_in_channel = phrase(&channel, &self.artist);
+        let vevo = channel.strip_suffix("vevo").is_some_and(|prefix| {
+            prefix
+                .split_whitespace()
+                .flat_map(str::chars)
+                .eq(self.artist.split_whitespace().flat_map(str::chars))
+        });
+        if !artist_in_channel && !vevo && (is_song || !phrase(&title, &self.artist)) {
+            return None;
+        }
+
+        // Only version markers outside the requested title count. "Live
+        // Forever" must still match, but "Live Forever (Live)" must not.
+        let extra_live = (prefix != self.artist && live_marker(prefix))
+            || live_marker(suffix)
+            || c.album.is_some_and(|album| {
+                let album = normalize(album);
+                album != self.title && live_marker(&album)
+            });
+        if extra_live && !self.live {
+            return None;
+        }
+        for marker in [
+            "cover",
+            "karaoke",
+            "instrumental",
+            "reaction",
+            "reacao",
+            "tutorial",
+            "remix",
+            "mashup",
+            "8d audio",
+            "slowed",
+            "sped up",
+            "acoustic",
+            "acustico",
+        ] {
+            if phrase(&title, marker) && !phrase(&self.title, marker) {
+                return None;
+            }
+        }
+
+        let mut score = if title == self.title { 40 } else { 0 };
+        if let Some(length) = c.duration_secs.filter(|_| self.duration_secs > 0) {
+            let delta = length.abs_diff(self.duration_secs);
+            // Music results should have the actual audio length. Official
+            // videos, in contrast, may have a spoken intro or credits.
+            score += match delta {
+                0..=2 => 45,
+                3..=5 => 35,
+                6..=12 => 20,
+                _ if is_song => return None,
+                13..=30 => 5,
+                _ => -20,
+            };
+        }
+        score += if vevo || (artist_in_channel && c.verified_artist) {
+            80
+        } else if channel.strip_suffix(" topic") == Some(&self.artist) {
+            70
+        } else if channel == self.artist {
+            55
+        } else if artist_in_channel {
+            20
+        } else {
+            0
+        };
+        if [
+            "official audio",
+            "audio oficial",
+            "official video",
+            "official music video",
+            "video oficial",
+            "clipe oficial",
+        ]
+        .iter()
+        .any(|p| phrase(&title, p))
+        {
+            score += 15;
+        }
+        Some(score)
+    }
+}
+
+struct AudioFormat<'a> {
+    url: &'a str,
+    mime: &'a str,
+    bitrate: u64,
+    content_length: u64,
+}
+
+/// Videos can carry dubs and narration besides the original recording.
+fn soundtrack_rank(format: &Value) -> u8 {
+    let Some(track) = format.get("audioTrack") else {
+        return 3;
+    };
+    let name = track
+        .get("displayName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if name.contains("original") {
+        3
+    } else if name.contains("descriptive") {
+        0
+    } else if track.get("audioIsDefault").and_then(Value::as_bool) == Some(true) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Prefer the original recording with its dynamics intact, then WebM/Opus to
+/// audio-only MP4/AAC, then the highest bitrate with a directly usable URL.
+fn pick_audio_format(player_response: &Value) -> Option<AudioFormat<'_>> {
+    player_response
+        .pointer("/streamingData/adaptiveFormats")?
+        .as_array()?
+        .iter()
+        .filter_map(|f| {
+            let mime = f.get("mimeType")?.as_str()?;
+            // Accept audio-only representations. In particular, an MP4 video
+            // which happens to carry AAC would waste mobile data and CPU.
+            let container = mime.split(';').next().unwrap_or_default().trim();
+            let codec = mime
+                .split_once("codecs=")
+                .map_or("", |(_, v)| v.trim_matches('"'));
+            let opus = match container {
+                "audio/webm" if codec == "opus" => true,
+                "audio/mp4" if codec.starts_with("mp4a.40.") && !codec.contains(',') => false,
+                _ => return None,
+            };
+            let format = AudioFormat {
+                url: f
+                    .get("url")?
+                    .as_str()
+                    .filter(|url| url.starts_with("https://"))?,
+                mime,
+                bitrate: f.get("bitrate").and_then(Value::as_u64).unwrap_or(0),
+                content_length: f
+                    .get("contentLength")?
+                    .as_str()?
+                    .parse()
+                    .ok()
+                    .filter(|&len| len > 0)?,
+            };
+            // Same recording with the loud parts compressed.
+            let compressed = f.get("isDrc").and_then(Value::as_bool) == Some(true);
+            let rank = (soundtrack_rank(f), !compressed, opus, format.bitrate);
+            Some((rank, format))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, format)| format)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_verification_requests_from_account_only_tracks() {
+        let check = |status, reason| {
+            let response = json!({"playabilityStatus": {"status": status, "reason": reason}});
+            check_playability(&response).map_err(|e| e.downcast::<AudioUnavailable>().unwrap())
+        };
+        assert!(check("OK", "").is_ok());
+        // YouTube also reports a distrusted address through other statuses.
+        for status in ["LOGIN_REQUIRED", "UNPLAYABLE"] {
+            assert!(matches!(
+                check(status, "Sign in to confirm you’re not a bot"),
+                Err(AudioUnavailable::VerificationRequired)
+            ));
+        }
+        assert!(matches!(
+            check("LOGIN_REQUIRED", "Sign in to view this video"),
+            Err(AudioUnavailable::LoginRequired)
+        ));
+        assert!(matches!(
+            check("UNPLAYABLE", "Video unavailable"),
+            Err(AudioUnavailable::Refused(_))
+        ));
+    }
+
+    fn formats(formats: Value) -> Value {
+        json!({"streamingData": {"adaptiveFormats": formats}})
+    }
+
+    fn picked(formats_: Value) -> Option<String> {
+        pick_audio_format(&formats(formats_)).map(|f| f.url.to_owned())
+    }
+
+    #[test]
+    fn missing_direct_url_does_not_hide_a_later_playable_format() {
+        let url = picked(json!([
+            {"mimeType":"audio/webm; codecs=opus", "contentLength":"9", "bitrate":160000},
+            {"mimeType":"audio/webm; codecs=opus", "contentLength":"9", "url":"https://example.org/song", "bitrate":96000},
+            {"mimeType":"audio/webm; codecs=opus", "contentLength":"9", "url":"", "bitrate":192000},
+            {"mimeType":"audio/webm; codecs=opus", "url":"https://example.org/endless", "bitrate":192000}
+        ]));
+        assert_eq!(url.as_deref(), Some("https://example.org/song"));
+    }
+
+    #[test]
+    fn accepts_aac_audio_only_and_never_a_music_video() {
+        let mut offered = json!([
+            {"mimeType":"video/mp4; codecs=avc1,mp4a.40.2","url":"https://example.org/movie","contentLength":"9","bitrate":1200000},
+            {"mimeType":"audio/mp4; codecs=mp4a.40.2,avc1","url":"https://example.org/mixed","contentLength":"9","bitrate":960000}
+        ]);
+        assert_eq!(picked(offered.clone()), None);
+        offered.as_array_mut().unwrap().push(
+            json!({"mimeType":"audio/mp4; codecs=mp4a.40.2", "url":"https://example.org/music","contentLength":"9","bitrate":128000})
+        );
+        assert_eq!(
+            picked(offered).as_deref(),
+            Some("https://example.org/music")
+        );
+    }
+
+    #[test]
+    fn prefers_the_original_recording_over_dubs_and_compressed_dynamics() {
+        let format = |url: &str, bitrate: u64, extra: Value| {
+            let mut format = json!({"mimeType": "audio/webm; codecs=\"opus\"", "contentLength": "9",
+                "url": format!("https://example.org/{url}"), "bitrate": bitrate});
+            format
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            format
+        };
+        let track = |name: &str, default: bool| json!({"audioTrack": {"displayName": name, "audioIsDefault": default}});
+        // The louder master and the dub have the higher peak bitrates.
+        assert_eq!(
+            picked(json!([
+                format("drc", 170000, json!({"isDrc": true})),
+                format("full", 150000, json!({})),
+                format("low", 60000, json!({}))
+            ]))
+            .as_deref(),
+            Some("https://example.org/full")
+        );
+        assert_eq!(
+            picked(json!([
+                format("dub", 156000, track("Indonesian", false)),
+                format("localized", 155000, track("Portuguese", true)),
+                format("original", 144000, track("English (US) original", false)),
+                format("narrated", 158000, track("English descriptive", false))
+            ]))
+            .as_deref(),
+            Some("https://example.org/original")
+        );
+        assert_eq!(
+            picked(json!([
+                format("dub", 156000, track("Indonesian", false)),
+                format("default", 144000, track("English", true))
+            ]))
+            .as_deref(),
+            Some("https://example.org/default")
+        );
+    }
+
+    fn radio_panel(items: Vec<Value>) -> Value {
+        let panel = json!({"playlistPanelRenderer": {"contents": items}});
+        let tab = json!({"tabRenderer": {"content": {"musicQueueRenderer": {"content": panel}}}});
+        json!({"contents": {"singleColumnMusicWatchNextResultsRenderer": {"tabbedRenderer": {
+            "watchNextTabbedResultsRenderer": {"tabs": [{}, tab]}
+        }}}})
+    }
+
+    fn radio_song(id: &str, title: &str, selected: bool) -> Value {
+        json!({"playlistPanelVideoRenderer": {
+            "videoId": id, "selected": selected, "title": {"runs": [{"text": title}]},
+            "shortBylineText": {"runs": [{"text": "Artist A"}, {"text": " & "}, {"text": "B"}]},
+            "lengthText": {"runs": [{"text": "3:09"}]},
+            "thumbnail": {"thumbnails": [
+                {"width": 120, "url": "https://art.test/small"},
+                {"width": 302, "url": "https://art.test/medium"},
+                {"width": 544, "url": "https://art.test/large"}
+            ]}
+        }})
+    }
+
+    #[test]
+    fn radio_preserves_server_order_and_skips_history_seed_and_duplicates() {
+        let seed = "J7p4bzqLvCw";
+        let response = radio_panel(vec![
+            radio_song("B3fore00000", "Previous", false),
+            radio_song(seed, "Blinding Lights", true),
+            json!({"playlistPanelVideoWrapperRenderer": {
+                "primaryRenderer": radio_song("3_g2un5M350", "Starboy", false),
+                "counterpart": [radio_song("C0unter0000", "Starboy Video", false)]
+            }}),
+            radio_song(seed, "Blinding Lights", false),
+            radio_song("!nval!d0000", "Bad ID", false),
+            radio_song("3_g2un5M350", "Starboy", false),
+            json!({"playlistPanelVideoRenderer": {"videoId": "XfEMj-z3TtA"}}),
+            radio_song("XfEMj-z3TtA", "STAY", false),
+        ]);
+        let tracks = parse_recommendations(&response, seed).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].video_id, "3_g2un5M350");
+        assert_eq!(tracks[0].title, "Starboy");
+        assert_eq!(tracks[0].artist, "Artist A & B");
+        assert_eq!(tracks[0].duration_secs, 189);
+        assert_eq!(tracks[0].cover.as_deref(), Some("https://art.test/medium"));
+        assert_eq!(tracks[1].title, "STAY");
+    }
+
+    #[test]
+    fn radio_unavailable_never_falls_back_to_search_results() {
+        let seed = "J7p4bzqLvCw";
+        let unrelated = json!({"contents": [radio_song("3_g2un5M350", "Not a queue", false)]});
+        assert!(parse_recommendations(&unrelated, seed).is_err());
+        let empty = radio_panel(vec![radio_song(seed, "Blinding Lights", false)]);
+        assert!(parse_recommendations(&empty, seed).is_err());
+        let denied = json!({"playabilityStatus": {"status":"LOGIN_REQUIRED"}});
+        assert!(parse_recommendations(&denied, seed).is_err());
+    }
+
+    fn song(id: &str, artist: &str, title: &str, album: &str, duration: &str) -> Value {
+        json!({"musicResponsiveListItemRenderer": {
+            "playlistItemData": { "videoId": id },
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": title}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                    {"text": artist}, {"text": " • "}, {"text": album}, {"text": " • "}, {"text": duration}
+                ]}}}
+            ]
+        }})
+    }
+
+    fn video(id: &str, channel: &str, title: &str, duration: &str) -> Value {
+        json!({"videoRenderer": {
+            "videoId": id,
+            "ownerText": {"runs": [{"text": channel}]},
+            "title": {"runs": [{"text": title}]},
+            "lengthText": {"simpleText": duration}
+        }})
+    }
+
+    #[test]
+    fn youtube_music_says_which_videos_are_music() {
+        let item = |id: &str, kind: Option<&str>, byline: &str| {
+            let mut video = json!({
+                "videoId": id,
+                "title": {"runs": [{"text": "Amor a Três (Ao Vivo)"}]},
+                "shortBylineText": {"runs": [{"text": "Príncipe"}]},
+                "longBylineText": {"runs": [{"text": byline}]},
+                "lengthText": {"runs": [{"text": "4:02"}]}
+            });
+            if let Some(kind) = kind {
+                video["navigationEndpoint"] = json!({"watchEndpoint": {
+                    "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {
+                        "musicVideoType": format!("MUSIC_VIDEO_TYPE_{kind}")
+                    }}
+                }});
+            }
+            json!({"content": {"playlistPanelVideoRenderer": video}})
+        };
+        let views = "Príncipe • 34 mi de visualizações • 104 mil marcações";
+        let mut blocked = item("lessonlesso", Some("UGC"), views);
+        blocked["content"]["playlistPanelVideoRenderer"]["title"] = json!({});
+        let found = parse_descriptions(&json!({"queueDatas": [
+            item("3mheNafgN80", Some("OMV"), views),
+            item("songsongson", Some("ATV"), "Príncipe • Londres • 2019"),
+            item("concertconc", Some("OFFICIAL_SOURCE_MUSIC"), views),
+            item("karaokekara", Some("UGC"), views),
+            item("podcastpodc", Some("PODCAST_EPISODE"), views),
+            item("unknownunkn", None, views),
+            blocked
+        ]}));
+        let music: Vec<_> = found.iter().map(|(is_music, _)| *is_music).collect();
+        assert_eq!(music, [true, true, true, false, false, false]);
+        assert_eq!(found[0].1.album, "");
+        assert_eq!(found[1].1.album, "Londres");
+        assert_eq!(found[0].1.duration_secs, 242);
+    }
+
+    #[test]
+    fn music_catalog_checks_artist_title_album_version_and_duration() {
+        let target = TrackMatch::new("Adele", "Hello", 295);
+        let response = json!([
+            song("other", "Another singer", "Hello", "25", "4:55"),
+            song("wrong-title", "Adele", "Hello Again", "25", "4:55"),
+            song("concert", "Adele", "Hello", "Live at Wembley", "4:55"),
+            song("extended", "Adele", "Hello", "25", "6:54"),
+            song("studio", "Adele", "Hello", "25", "4:56"),
+            song("tie", "Adele", "Hello", "Best Of", "4:56")
+        ]);
+        let best = target.best(&response, SearchKind::Songs).unwrap();
+        assert_eq!(best.video_id, "studio");
+        assert_eq!(best.duration_secs, Some(296));
+        assert!(matches!(best.title, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn vevo_beats_a_live_topic_upload_even_with_a_video_intro() {
+        let target = TrackMatch::new("The Weeknd", "Blinding Lights", 202);
+        let response = json!([
+            video(
+                "live",
+                "The Weeknd - Topic",
+                "Blinding Lights (Live)",
+                "3:22"
+            ),
+            video(
+                "lyrics",
+                "Lyrics",
+                "The Weeknd - Blinding Lights (Lyrics)",
+                "3:22"
+            ),
+            video(
+                "vevo",
+                "TheWeekndVEVO",
+                "The Weeknd - Blinding Lights (Official Video)",
+                "4:23"
+            )
+        ]);
+        assert_eq!(
+            target.best(&response, SearchKind::Videos).unwrap().video_id,
+            "vevo"
+        );
+    }
+
+    #[test]
+    fn reject_live_only_results_for_studio_requests() {
+        for title in [
+            "Live: Alive",
+            "Alive (AO VIVO)",
+            "Alive [En vivo]",
+            "Alive - Live at Wembley",
+            "Alive (Unplugged)",
+        ] {
+            let response = video("concert", "Pearl Jam - Topic", title, "5:41");
+            assert!(
+                TrackMatch::new("Pearl Jam", "Alive", 341)
+                    .best(&response, SearchKind::Videos)
+                    .is_none(),
+                "{title}"
+            );
+        }
+        let response = video("live", "Oasis", "Oasis - Live Forever (Live)", "4:36");
+        assert!(
+            TrackMatch::new("Oasis", "Live Forever", 276)
+                .best(&response, SearchKind::Videos)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn explicit_live_and_remix_requests_are_preserved() {
+        for version in ["Ao Vivo", "Live", "Remix"] {
+            let requested = format!("Infiel ({version})");
+            let response = json!([
+                song("studio", "Marília Mendonça", "Infiel", "Infiel", "3:22"),
+                song(
+                    "requested",
+                    "MARÍLIA MENDONÇA",
+                    &requested,
+                    &requested,
+                    "3:23"
+                )
+            ]);
+            let target = TrackMatch::new("Marilia Mendonca", &requested, 202);
+            assert_eq!(
+                target.best(&response, SearchKind::Songs).unwrap().video_id,
+                "requested"
+            );
+        }
+    }
+
+    #[test]
+    fn honors_verified_artist_and_rejects_unrequested_alternatives() {
+        let target = TrackMatch::new("Adele", "Hello", 295);
+        let mut artist = video(
+            "official",
+            "Adele",
+            "Adele - Hello (Official Music Video)",
+            "6:07",
+        );
+        artist["videoRenderer"]["ownerBadges"] = json!([
+            {"metadataBadgeRenderer":{"style":"BADGE_STYLE_TYPE_VERIFIED_ARTIST"}}
+        ]);
+        let response = json!([
+            video("fan", "Fan Channel", "Adele - Hello (Lyrics)", "4:55"),
+            video("remix", "AdeleVEVO", "Hello (Remix)", "4:55"),
+            video("cover", "Adele - Topic", "Hello (Cover)", "4:55"),
+            artist
+        ]);
+        assert_eq!(
+            target.best(&response, SearchKind::Videos).unwrap().video_id,
+            "official"
+        );
+    }
+}

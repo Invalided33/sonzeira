@@ -1,0 +1,211 @@
+[package]
+name = "esound-rs"
+version = "0.2.0"
+edition = "2024"
+description = "Music player for Android and desktop, in Rust and egui"
+# The app looks for updates in the releases there.
+repository = "https://github.com/Invalided33/sonzeira"
+publish = false
+
+# rlib for the desktop binary to link against; cdylib so cargo-apk2 can build
+# the Android shared library (NativeActivity entry point).
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# Only the stereo gain kernel requires nightly. The rest also builds on stable.
+portable-simd = []
+
+[dependencies]
+anyhow = "1.0.104"
+# Names the type of reqwest's chunks, which go into the GrowingBuffer uncopied.
+bytes = "1"
+directories = "6.0.0"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+# eframe default features are selected per-target below (accesskit on desktop,
+# NativeActivity on Android — the two are mutually exclusive).
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "links", "system_fonts"] }
+egui = "0.37.0"
+egui_extras = { version = "0.37.0", features = ["image"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+log = "0.4.35"
+# Checks downloaded updates. rustls uses it already.
+ring = "0.17"
+# TLS is rustls with the ring provider (no cmake needed), configured in
+# src/http.rs. Without an explicit configuration, `reqwest::Client::new()` panics.
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "gzip", "brotli", "query", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rodio = { version = "0.23.0", features = ["symphonia-aac", "symphonia-flac", "symphonia-isomp4", "symphonia-mkv", "symphonia-mp3", "symphonia-vorbis", "symphonia-wav"] }
+# Vendored libopus built by cmake-rs. Android uses the NDK toolchain
+# and Ninja. The desktop MSVC configuration is independent.
+opus-head-sys = "0.1"
+# symphonia core types (Packet, Decoder API). rodio re-exports what it
+# uses but not the mkv demuxer types we need to iterate packets.
+symphonia = { version = "0.5", default-features = false, features = ["mkv"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+url = "2.5.8"
+# HTTP/3 for networks that YouTube refuses over TCP (src/http3.rs).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+# User-space WireGuard for networks that it refuses anyway (src/tunnel.rs).
+# boringtun speaks the protocol and smoltcp is the TCP/IP stack above it, so
+# there is no TUN device, root or VpnService involved.
+boringtun = { version = "0.7", default-features = false }
+smoltcp = { version = "0.14", default-features = false, features = [
+    "std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-dns",
+    "socket-tcp", "socket-dns", "dns-max-server-count-2",
+    "assembler-max-segment-count-32",
+] }
+base64 = "0.22"
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+# ---- Desktop-only: certificates checked by the system + env logger
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rustls-platform-verifier = "0.7"
+eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+env_logger = "0.11.11"
+
+# ---- Android-only: NativeActivity glue, Oboe for
+#      audio (no cpal).
+[target.'cfg(target_os = "android")'.dependencies]
+# Bundled Mozilla CA roots: avoids rustls-platform-verifier, which needs JNI/Java
+# classes a pure-NativeActivity APK doesn't ship.
+webpki-roots = "0.26"
+eframe = { version = "0.37.0", default-features = false, features = ["android-native-activity", "default_fonts", "glow"] }
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.14"
+# cpal (the rodio default audio backend) crashes in NativeActivity on recent
+# Android because it does JNI calls expecting a full Java classloader context.
+# Oboe is Google's native C++ audio library and ships as a static lib with
+# precompiled bindings for aarch64/x86_64; the default feature set has no
+# JNI dependency at all, so it works fine from a plain NativeActivity.
+oboe = { version = "0.6", default-features = false }
+# Bounded PCM queue between the decoder and Oboe's real-time callback.
+rtrb = "0.3"
+# JNI bindings used by `media_session.rs` to drive a MediaSession and a
+# MediaStyle notification (lock-screen / notification shade transport
+# controls). jni-min-helper ships a prebuilt DEX that subclasses
+# BroadcastReceiver so notification action buttons can call back into Rust
+# without us having to compile and sign a Java helper.
+jni = "0.22"
+jni-min-helper = "0.4"
+ndk-context = "0.1"
+
+# cargo-apk2 packaging metadata. Unlike cargo-apk, it compiles the classes in
+# `java/` into the APK.
+#
+# The package keeps the app's first name. Android tells apps apart by it, so
+# with another one an update would install as a second, empty app.
+[package.metadata.android]
+package = "com.esound.rs"
+# arm64-v8a for every modern phone, x86_64 so the app also runs natively on
+# standard Android Studio emulators (which otherwise fall back to the SDK's
+# ARM-on-x86 binary translator, whose JNI handling panics inside cpal and
+# the android-activity glue).
+build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
+strip = "strip"
+java_sources = "java"
+resources = "res"
+include_cplusplus_shared = true
+
+# min 26 (Android 8.0): required by AAudio, the audio backend cpal/rodio links.
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "Sonzeira"
+icon = "@mipmap/ic_launcher"
+theme = "@style/App"
+
+# cargo-apk2 doesn't auto-generate an activity entry (cargo-apk did);
+# declare the activity + its launcher intent-filter explicitly.
+#
+# We use `com.esound.rs.EsoundActivity` instead of the bare
+# `android.app.NativeActivity` so we can override `onDestroy()` and
+# `Runtime.halt(0)` the process before Samsung's ANR watchdog fires.
+# See `java/com/esound/rs/EsoundActivity.java` for the full context —
+# the short version is that winit ignores MainEvent::Destroy, so
+# without this subclass the Rust side never learns the Activity is
+# dead, and OneUI force-closes the app ~10s later.
+[[package.metadata.android.application.activity]]
+name = "com.esound.rs.EsoundActivity"
+# Android starts the activity again after a change that is not listed here,
+# such as the switch to dark mode in the evening. The app and the music would
+# end with the old one.
+config_changes = "orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|fontScale|locale|layoutDirection|keyboard|keyboardHidden|navigation"
+
+[[package.metadata.android.application.activity.meta_data]]
+name = "android.app.lib_name"
+value = "esound_rs"
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.MAIN"]
+categories = ["android.intent.category.LAUNCHER"]
+
+# Foreground service for background audio playback. The service's
+# only job is to call `startForeground` with the notification Rust
+# built; see `java/com/esound/rs/PlaybackService.java`.
+[[package.metadata.android.application.service]]
+name = ".PlaybackService"
+exported = false
+foreground_service_type = "mediaPlayback"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.ACCESS_NETWORK_STATE"
+
+# Required on Android 13+ (API 33) to post notifications. The system
+# automatically prompts the user on first notify() call; if denied, the
+# lock-screen MediaSession still works but the shade notification is
+# silently dropped.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.POST_NOTIFICATIONS"
+
+# Required to run `PlaybackService` as a foreground service on
+# Android 9+ (and specifically typed mediaPlayback on Android 14+).
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
+
+# For the button that updates the app. The second one spares the user the
+# system's question from Android 12 on.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.REQUEST_INSTALL_PACKAGES"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION"
+
+# The key that signs the app is not part of the repository. See
+# `scripts/build-android.sh`.
+
+[profile.release]
+opt-level = 3
+# `fat` LTO + a single codegen unit let rustc inline across the crate
+# graph; pays off on hot paths that cross crate boundaries (serde +
+# futures combinators on the fetch path, rodio/symphonia inside the
+# decoder). Build time roughly triples vs `thin`, which we accept on
+# release-only.
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# Criterion for micro-benchmarks of the buffer behind playback.
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["plotters", "cargo_bench_support"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+# Certificate for the local server in the HTTP/3 tests.
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+
+[[bench]]
+name = "micro"
+harness = false

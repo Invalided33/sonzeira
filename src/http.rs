@@ -1,0 +1,41 @@
+//! HTTP client configuration shared by the direct connection and the tunnel.
+
+use anyhow::Result;
+use rustls::ClientConfig;
+use rustls::crypto::ring;
+use std::sync::Arc;
+use std::time::Duration;
+
+const USER_AGENT: &str = concat!("sonzeira/", env!("CARGO_PKG_VERSION"));
+
+/// Responses can remain open through playback pauses, so there is no overall
+/// deadline here. Metadata requests set their own, and audio times each read.
+pub fn builder() -> Result<reqwest::ClientBuilder> {
+    Ok(reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(10))
+        .use_preconfigured_tls(tls()?))
+}
+
+pub fn client() -> Result<reqwest::Client> {
+    Ok(builder()?.build()?)
+}
+
+/// The same handshake on every platform, so that a check on the PC says what
+/// the phone gets.
+pub(crate) fn tls() -> Result<ClientConfig> {
+    let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()?;
+
+    // The system verifier needs Java classes that the APK does not ship.
+    #[cfg(target_os = "android")]
+    let builder = {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder.with_root_certificates(roots)
+    };
+    #[cfg(not(target_os = "android"))]
+    let builder = rustls_platform_verifier::BuilderVerifierExt::with_platform_verifier(builder)?;
+
+    Ok(builder.with_no_client_auth())
+}

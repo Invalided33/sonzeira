@@ -1,0 +1,7 @@
+/target/
+/dist/
+
+# The key that signs the app. Whoever has it can publish updates.
+*.keystore
+*.jks
+signing.env

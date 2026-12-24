@@ -1,0 +1,6 @@
+<resources>
+    <!-- What shows until the first frame. Android 12 puts the icon on it. -->
+    <style name="App" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">#0F0E16</item>
+    </style>
+</resources>

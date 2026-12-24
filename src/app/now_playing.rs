@@ -1,0 +1,741 @@
+//! The full player: cover, seeking, lyrics and what plays next.
+//!
+//! It is a sheet over the whole window. The controls stay in place at the
+//! bottom, in reach of the thumb. Above them, the cover gives way to the lyrics
+//! or the queue. A window that is wide enough shows the cover beside either.
+
+use super::*;
+use crate::lyrics::{Line, Lyrics, line_at};
+use egui::{Align, Align2, FontId, Layout, UiBuilder, pos2, vec2};
+
+/// The lyrics stay where the listener scrolled them for this many seconds.
+const BROWSE: f64 = 3.0;
+
+/// What fills the space above the controls.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Pane {
+    #[default]
+    Cover,
+    Lyrics,
+    Queue,
+}
+
+pub(super) enum LyricsState {
+    Loading,
+    Ready(Lyrics),
+    /// The lyrics service does not know the song.
+    Missing,
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+pub(super) struct NowPlaying {
+    open: bool,
+    /// How much of the sheet is below the window, from 0 to 1.
+    closed: f32,
+    pane: Pane,
+    /// What the finger on the sheet is doing.
+    drag: Option<Axis>,
+    /// How far a swipe moved the cover sideways.
+    slide: f32,
+    /// Main colour of the cover, on its way from the previous song's.
+    tint: Option<[f32; 3]>,
+    pub lyrics: HashMap<u64, LyricsState>,
+    /// The song and line that the lyrics last scrolled to. Within a song they
+    /// glide, and otherwise start in the right place.
+    followed: Option<(u64, usize)>,
+    /// When the listener last scrolled the lyrics.
+    browsed: Option<f64>,
+    /// One is enough, and each takes 4 MB.
+    pub large_cover: Option<(String, CoverState)>,
+    /// Reading along should not end with the screen turning off by itself.
+    screen_on: bool,
+}
+
+impl Default for NowPlaying {
+    fn default() -> Self {
+        Self {
+            open: false,
+            closed: 1.0,
+            pane: Pane::default(),
+            drag: None,
+            slide: 0.0,
+            tint: None,
+            lyrics: HashMap::new(),
+            followed: None,
+            browsed: None,
+            large_cover: None,
+            screen_on: false,
+        }
+    }
+}
+
+impl NowPlaying {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn covers_all(&self) -> bool {
+        self.closed <= 0.0
+    }
+
+    pub fn open(&mut self) {
+        self.open = true;
+        self.show(Pane::Cover);
+        self.retry_lyrics();
+    }
+
+    /// Forget failed lookups, so that they are made again.
+    pub fn retry_lyrics(&mut self) {
+        self.lyrics
+            .retain(|_, lyrics| !matches!(lyrics, LyricsState::Failed));
+    }
+
+    /// Go back one step. `false` if the player is closed already.
+    pub fn dismiss(&mut self, wide: bool) -> bool {
+        if self.open && self.pane != Pane::Cover && !wide {
+            self.show(Pane::Cover);
+            return true;
+        }
+        std::mem::take(&mut self.open)
+    }
+
+    #[cfg(test)]
+    pub fn browse(&mut self, now: f64) {
+        self.browsed = Some(now);
+    }
+
+    fn show(&mut self, pane: Pane) {
+        self.pane = pane;
+        self.followed = None;
+        self.browsed = None;
+    }
+
+    /// Move towards where the finger left off to.
+    pub fn animate(&mut self, ctx: &egui::Context, height: f32) {
+        if self.drag.is_none() {
+            let closed = if self.open { 0.0 } else { 1.0 };
+            approach(ctx, &mut self.closed, closed, 0.5 / height);
+            approach(ctx, &mut self.slide, 0.0, 0.5);
+        }
+    }
+
+    fn approach_tint(&mut self, ctx: &egui::Context, tint: Color32) -> Color32 {
+        let target = [tint.r(), tint.g(), tint.b()].map(f32::from);
+        let current = self.tint.get_or_insert(target);
+        for (value, target) in current.iter_mut().zip(target) {
+            approach(ctx, value, target, 0.5);
+        }
+        let [r, g, b] = current.map(|value| value.round() as u8);
+        Color32::from_rgb(r, g, b)
+    }
+}
+
+/// Cover most of the distance to `target` in a tenth of a second.
+fn approach(ctx: &egui::Context, value: &mut f32, target: f32, precision: f32) {
+    if (*value - target).abs() <= precision {
+        *value = target;
+        return;
+    }
+    let elapsed = ctx.input(|i| i.stable_dt).min(0.05);
+    *value = egui::lerp(*value..=target, 1.0 - (-16.0 * elapsed).exp());
+    ctx.request_repaint();
+}
+
+fn cut_top(rect: &mut Rect, height: f32) -> Rect {
+    let (top, rest) = rect.split_top_bottom_at_y(rect.top() + height);
+    *rect = rest;
+    top
+}
+
+fn cut_bottom(rect: &mut Rect, height: f32) -> Rect {
+    let (rest, bottom) = rect.split_top_bottom_at_y(rect.bottom() - height);
+    *rect = rest;
+    bottom
+}
+
+fn child(ui: &mut egui::Ui, rect: Rect, layout: Layout) -> egui::Ui {
+    ui.new_child(UiBuilder::new().max_rect(rect).layout(layout))
+}
+
+fn gradient(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    painter.add(mesh);
+}
+
+/// The background of the sheet.
+#[derive(Clone, Copy)]
+struct Backdrop {
+    sheet: Rect,
+    tint: Color32,
+}
+
+impl Backdrop {
+    fn at(&self, y: f32) -> Color32 {
+        let depth = ((y - self.sheet.top()) / self.sheet.height()).clamp(0.0, 1.0);
+        self.tint.lerp_to_gamma(theme::BG, 0.85 * depth)
+    }
+
+    /// Let a list fade out at both ends instead of cutting through a line.
+    fn fade_edges(&self, painter: &egui::Painter, list: Rect) {
+        let [mut top, mut bottom] = [list; 2];
+        top.max.y = list.top() + 20.0;
+        bottom.min.y = list.bottom() - 20.0;
+        let clear = Color32::TRANSPARENT;
+        gradient(painter, top, self.at(list.top()), clear);
+        gradient(painter, bottom, clear, self.at(list.bottom()));
+    }
+}
+
+impl EsoundApp {
+    pub(super) fn ui_now_playing(&mut self, ui: &mut egui::Ui, playback: &Playback, screen: Rect) {
+        let wide = screen.width() >= WIDE;
+        let shown = match self.now_playing.pane {
+            Pane::Cover if wide => Pane::Lyrics,
+            pane => pane,
+        };
+        let reading = self.now_playing.open && shown == Pane::Lyrics && !playback.paused;
+        if reading != self.now_playing.screen_on {
+            self.now_playing.screen_on = reading;
+            crate::media_session::keep_screen_on(reading);
+        }
+        if self.now_playing.closed >= 1.0 {
+            self.now_playing.tint = None;
+            return;
+        }
+        self.load_lyrics(playback);
+        // Have the next cover ready for a swipe.
+        let next = self.queue.next().and_then(|track| track.cover.clone());
+        self.load_cover(next.as_deref());
+
+        let sheet = screen.translate(vec2(0.0, self.now_playing.closed * screen.height()));
+        let ui = &mut ui.new_child(UiBuilder::new().id_salt("now_playing").max_rect(sheet));
+        // Nothing underneath reacts while the sheet moves.
+        ui.interact(
+            sheet,
+            ui.make_persistent_id("sheet"),
+            Sense::click_and_drag(),
+        );
+        // It assumes that lists have a plain background.
+        ui.spacing_mut().scroll.fade.strength = 0.0;
+
+        let tint = self
+            .load_cover(playback.track.cover.as_deref())
+            .map_or(theme::BG_ELEV, |(_, tint)| tint);
+        let backdrop = Backdrop {
+            sheet,
+            tint: self.now_playing.approach_tint(ui.ctx(), tint),
+        };
+        gradient(
+            ui.painter(),
+            sheet,
+            backdrop.at(sheet.top()),
+            backdrop.at(sheet.bottom()),
+        );
+
+        let mut main = (sheet - insets(ui.ctx())).shrink2(vec2(20.0, 0.0));
+        main.max.y -= 8.0;
+        let mut side = main;
+        if wide {
+            main.max.x = main.left() + (main.width() * 0.44).min(480.0);
+            side.min.x = main.right() + 32.0;
+            side.min.y += 6.0;
+        }
+        let header = cut_top(&mut main, 52.0);
+        let switch = if wide {
+            cut_top(&mut side, 42.0)
+        } else {
+            let switch = cut_bottom(&mut main, 42.0);
+            main.max.y -= 6.0;
+            switch
+        };
+        let transport = cut_bottom(&mut main, 72.0);
+        let scrubber = cut_bottom(&mut main, 46.0);
+        let title = cut_bottom(&mut main, 58.0);
+        main.max.y -= 6.0;
+
+        // On a phone held sideways, the cover gets too small to be worth it.
+        let cover = (wide || shown == Pane::Cover) && main.width().min(main.height()) >= 110.0;
+        self.grip(ui, if cover { header.union(title) } else { header });
+        self.player_header(ui, header, playback);
+        if cover {
+            self.cover_pane(ui, main, playback, !wide);
+        }
+        self.song_title(ui, title, playback, !cover);
+        self.scrubber(ui, scrubber, playback);
+        self.transport(ui, transport, playback, 66.0);
+        self.pane_switch(ui, switch, shown);
+
+        let list = if wide {
+            side.with_min_y(side.top() + 8.0)
+        } else {
+            main
+        };
+        match shown {
+            Pane::Cover => return,
+            Pane::Lyrics => self.lyrics_pane(ui, list, playback),
+            Pane::Queue => self.queue_pane(ui, list),
+        }
+        backdrop.fade_edges(ui.painter(), list);
+    }
+
+    /// Ask for the lyrics once the song plays. Only then the length of its
+    /// audio is known, which tells apart lyrics of different recordings.
+    fn load_lyrics(&mut self, playback: &Playback) {
+        let id = playback.track.id;
+        let settled = playback.ready || self.playback_error.is_some();
+        if !settled || self.now_playing.lyrics.contains_key(&id) {
+            return;
+        }
+        self.now_playing.lyrics.insert(id, LyricsState::Loading);
+        // The player knows the file that a radio song was found in.
+        let playing = self.player.as_ref().and_then(|p| p.current.as_ref());
+        let mut track = playing
+            .filter(|track| track.id == id)
+            .unwrap_or(&playback.track)
+            .clone();
+        track.duration = playback.total.as_secs_f32().round() as u32;
+        self.engine.fetch_lyrics(track);
+    }
+
+    /// Pull the sheet down to close it, or swipe to change the song.
+    fn grip(&mut self, ui: &egui::Ui, rect: Rect) {
+        let grip = ui.interact(rect, ui.make_persistent_id("grip"), Sense::click_and_drag());
+        let player = &mut self.now_playing;
+        if let Some(moved) = grip.total_drag_delta() {
+            // The first movement decides which of the two it is.
+            if player.drag.is_none() && moved.length() > 6.0 {
+                player.drag = Some(if moved.x.abs() > moved.y.abs() {
+                    Axis::Horizontal
+                } else {
+                    Axis::Vertical
+                });
+            }
+            match player.drag {
+                Some(Axis::Horizontal) => player.slide = moved.x,
+                Some(Axis::Vertical) => {
+                    // A sheet that is out of sight could not see the drag end.
+                    player.closed = (moved.y / ui.max_rect().height()).clamp(0.0, 0.99);
+                }
+                None => {}
+            }
+        } else if let Some(axis) = player.drag.take() {
+            let pulled = player.closed * ui.max_rect().height();
+            let speed = ui.input(|i| i.pointer.velocity().y);
+            match axis {
+                Axis::Vertical if pulled > 110.0 || (pulled > 16.0 && speed > 700.0) => {
+                    player.open = false;
+                }
+                Axis::Horizontal if player.slide.abs() > 64.0 => {
+                    let forward = player.slide < 0.0;
+                    let changed = if forward {
+                        self.next_track()
+                    } else {
+                        self.prev_track()
+                    };
+                    if changed {
+                        // The new cover follows from the other side.
+                        let side = if forward { 0.6 } else { -0.6 };
+                        self.now_playing.slide = side * rect.width();
+                    }
+                }
+                _ => {}
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn player_header(&mut self, ui: &mut egui::Ui, rect: Rect, playback: &Playback) {
+        // Line up the glyphs, and not their touch targets, with the cover.
+        let row = rect.expand2(vec2(10.0, 0.0));
+        let mut left = child(ui, row, Layout::left_to_right(Align::Center));
+        if Self::icon_button(&mut left, icons::CARET_DOWN, 44.0, theme::TEXT, "Fechar").clicked() {
+            self.now_playing.open = false;
+        }
+        let mut right = child(ui, row, Layout::right_to_left(Align::Center));
+        if Self::icon_button(
+            &mut right,
+            icons::DOTS_THREE,
+            44.0,
+            theme::TEXT,
+            "Mais opções",
+        )
+        .clicked()
+        {
+            self.menu = Some(playback.track.clone());
+        }
+        let text = Rect::from_center_size(rect.center(), vec2(rect.width() - 88.0, 36.0));
+        let mut text = child(ui, text, Layout::top_down(Align::Center));
+        text.spacing_mut().item_spacing.y = 1.0;
+        for line in [
+            RichText::new("Tocando de")
+                .size(12.0)
+                .color(Color32::from_white_alpha(190)),
+            RichText::new(&self.source).font(theme::bold(14.0)),
+        ] {
+            text.add(egui::Label::new(line).truncate().selectable(false));
+        }
+    }
+
+    fn song_title(&mut self, ui: &mut egui::Ui, rect: Rect, playback: &Playback, thumbnail: bool) {
+        let track = &playback.track;
+        let mut actions = child(
+            ui,
+            rect.with_max_x(rect.right() + 10.0),
+            Layout::right_to_left(Align::Center),
+        );
+        let (heart, color, label) = if self.lib.is_favorite(track.id) {
+            (icons::HEART_FILLED, theme::ACCENT, "Remover das favoritas")
+        } else {
+            (icons::HEART_STRAIGHT, theme::TEXT, "Favoritar")
+        };
+        let favorite = Self::icon_button(&mut actions, heart, 48.0, color, label);
+        let mut text = rect.with_max_x(favorite.rect.left() - 8.0);
+        let (title, artist) = if thumbnail {
+            let cover =
+                Rect::from_center_size(rect.left_center() + vec2(24.0, 0.0), Vec2::splat(48.0));
+            self.paint_cover(ui, track.cover.as_deref(), cover, 8);
+            let back = ui.interact(cover, ui.make_persistent_id("thumbnail"), Sense::click());
+            back.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Ver a capa")
+            });
+            if back.on_hover_text("Ver a capa").clicked() {
+                self.now_playing.show(Pane::Cover);
+            }
+            text.min.x = cover.right() + 12.0;
+            (18.0, 14.0)
+        } else {
+            (22.0, 15.0)
+        };
+        let height = 1.2 * (title + artist) + 2.0;
+        text.min.y = rect.center().y - height / 2.0;
+        Self::metadata(
+            ui,
+            text,
+            RichText::new(&track.title).font(theme::bold(title)),
+            RichText::new(&track.artist)
+                .size(artist)
+                .color(Color32::from_white_alpha(190)),
+        );
+        if favorite.clicked() {
+            self.toggle_favorite(track);
+        }
+    }
+
+    /// The cover, with the lines being sung below it.
+    fn cover_pane(&mut self, ui: &mut egui::Ui, rect: Rect, playback: &Playback, lyrics: bool) {
+        let mut rect = rect;
+        if lyrics {
+            let preview = cut_bottom(&mut rect, 54.0);
+            rect.max.y -= 4.0;
+            self.lyrics_preview(ui, preview, playback);
+        }
+        let side = rect.width().min(rect.height());
+        let slide = self.now_playing.slide;
+        let cover = Rect::from_center_size(rect.center() + vec2(slide, 0.0), Vec2::splat(side));
+        let mut ui = child(ui, cover, Layout::default());
+        ui.multiply_opacity(1.0 - (slide.abs() / rect.width()).min(1.0));
+        let shadow = egui::Shadow {
+            offset: [0, 8],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(110),
+        };
+        ui.painter().add(shadow.as_shape(cover, 14));
+        self.paint_large_cover(&ui, &playback.track, cover);
+    }
+
+    /// The small cover stands in until the large one is here.
+    fn paint_large_cover(&mut self, ui: &egui::Ui, track: &SavedTrack, rect: Rect) {
+        let url = track
+            .large_cover()
+            .filter(|url| Some(url) != track.cover.as_ref());
+        if let Some(url) = url {
+            match &self.now_playing.large_cover {
+                Some((large, CoverState::Ready(texture, _))) if *large == url => {
+                    paint_square(ui, texture, rect, 14);
+                    return;
+                }
+                Some((large, _)) if *large == url => {}
+                _ => {
+                    self.engine.fetch_cover(url.clone());
+                    self.now_playing.large_cover = Some((url, CoverState::Loading));
+                }
+            }
+        }
+        self.paint_cover(ui, track.cover.as_deref(), rect, 14);
+    }
+
+    /// The current line and the next one. The space is there for every song, so
+    /// that nothing moves when the lyrics arrive.
+    fn lyrics_preview(&mut self, ui: &mut egui::Ui, rect: Rect, playback: &Playback) {
+        let state = self.now_playing.lyrics.get(&playback.track.id);
+        let Some(LyricsState::Ready(Lyrics::Synced(lines))) = state else {
+            return;
+        };
+        let next = line_at(lines, playback.position).map_or(0, |line| line + 1);
+        let open = ui
+            .interact(rect, ui.make_persistent_id("preview"), Sense::click())
+            .on_hover_text("Ver a letra");
+        let mut text = child(
+            ui,
+            rect.with_min_y(rect.top() + 6.0),
+            Layout::top_down(Align::Center),
+        );
+        text.spacing_mut().item_spacing.y = 3.0;
+        for (line, size, alpha) in [
+            (next.checked_sub(1).map(|i| &lines[i]), 17.0, 255),
+            (lines.get(next), 15.0, 165),
+        ] {
+            let words = match line {
+                Some(line) if !line.text.is_empty() => &line.text,
+                // Nobody sings yet, or for the moment.
+                _ if alpha == 255 => icons::MUSIC_NOTES,
+                _ => " ",
+            };
+            let words = RichText::new(words)
+                .font(theme::bold(size))
+                .color(Color32::from_white_alpha(alpha));
+            text.add(egui::Label::new(words).truncate().selectable(false));
+        }
+        if open.clicked() {
+            self.now_playing.show(Pane::Lyrics);
+        }
+    }
+
+    /// Lyrics and queue, one tap away from the cover and from each other.
+    fn pane_switch(&mut self, ui: &mut egui::Ui, rect: Rect, shown: Pane) {
+        let gap = 12.0;
+        let width = ((rect.width() - gap) / 2.0).min(200.0);
+        let start = rect.center().x - width - gap / 2.0;
+        for (i, (pane, icon, label)) in [
+            (Pane::Lyrics, icons::LYRICS, "Letra"),
+            (Pane::Queue, icons::QUEUE, "A seguir"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pill = Rect::from_min_size(
+                pos2(start + i as f32 * (width + gap), rect.top()),
+                vec2(width, rect.height()),
+            );
+            let selected = shown == pane;
+            let response = ui.interact(pill, ui.make_persistent_id(label), Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
+            });
+            let (fill, color) = if selected {
+                (theme::TEXT, theme::BG)
+            } else {
+                (Color32::from_white_alpha(24), theme::TEXT)
+            };
+            ui.painter().rect_filled(pill, 21, fill);
+            ui.painter().text(
+                pill.center(),
+                Align2::CENTER_CENTER,
+                format!("{icon}  {label}"),
+                FontId::proportional(15.0),
+                color,
+            );
+            if response.clicked() {
+                self.now_playing
+                    .show(if selected { Pane::Cover } else { pane });
+            }
+        }
+    }
+
+    // --- lyrics -------------------------------------------------------
+
+    fn lyrics_pane(&mut self, ui: &mut egui::Ui, rect: Rect, playback: &Playback) {
+        let id = playback.track.id;
+        let message = match self.now_playing.lyrics.get(&id) {
+            Some(LyricsState::Ready(Lyrics::Synced(_))) => {
+                self.synced_lyrics(ui, rect, playback);
+                return;
+            }
+            Some(LyricsState::Ready(Lyrics::Plain(lines))) => {
+                let ui = &mut child(ui, rect, Layout::top_down(Align::Min));
+                theme::scroll_area()
+                    .id_salt(("lyrics", id))
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.add_space(12.0);
+                        for line in lines {
+                            let line = RichText::new(line).font(theme::bold(19.0));
+                            ui.add(egui::Label::new(line).wrap().selectable(false));
+                        }
+                        ui.add_space(24.0);
+                    });
+                return;
+            }
+            None | Some(LyricsState::Loading) => {
+                let spinner = Rect::from_center_size(rect.center(), Vec2::splat(28.0));
+                egui::Spinner::new()
+                    .color(theme::TEXT)
+                    .paint_at(ui, spinner);
+                return;
+            }
+            Some(LyricsState::Ready(Lyrics::Instrumental)) => "Música instrumental",
+            Some(LyricsState::Missing) => "Letra não encontrada",
+            Some(LyricsState::Failed) => "Não foi possível buscar a letra",
+        };
+        let failed = matches!(self.now_playing.lyrics.get(&id), Some(LyricsState::Failed));
+        let middle = Rect::from_center_size(rect.center(), vec2(rect.width(), 80.0));
+        let ui = &mut child(ui, middle, Layout::top_down(Align::Center));
+        ui.label(RichText::new(message).font(theme::bold(18.0)));
+        if failed && Self::chip(ui, "Tentar novamente", false) {
+            self.now_playing.lyrics.remove(&id);
+        }
+    }
+
+    /// The current line stays in the middle. Tap any other to go there.
+    fn synced_lyrics(&mut self, ui: &mut egui::Ui, rect: Rect, playback: &Playback) {
+        let id = playback.track.id;
+        let player = &mut self.now_playing;
+        let Some(LyricsState::Ready(Lyrics::Synced(lines))) = player.lyrics.get(&id) else {
+            return;
+        };
+        let current = line_at(lines, playback.position);
+
+        let scrolls = ui.rect_contains_pointer(rect)
+            && ui.input(|i| {
+                i.smooth_scroll_delta().y != 0.0
+                    || (i.pointer.any_down() && i.pointer.is_decidedly_dragging())
+            });
+        let now = ui.input(|i| i.time);
+        if scrolls {
+            player.browsed = Some(now);
+        }
+        // A paused song leaves time to read on.
+        if player
+            .browsed
+            .is_some_and(|at| now - at > BROWSE && !playback.paused)
+        {
+            player.browsed = None;
+            player.followed = Some((id, usize::MAX));
+        }
+        let target = (id, current.unwrap_or(0));
+        let scroll = if player.browsed.is_some() || player.followed == Some(target) {
+            None
+        } else if player.followed.is_some_and(|(song, _)| song == id) {
+            Some(egui::style::ScrollAnimation::duration(0.35))
+        } else {
+            Some(egui::style::ScrollAnimation::none())
+        };
+        if scroll.is_some() {
+            player.followed = Some(target);
+        }
+
+        let mut chosen = None;
+        let ui = &mut child(ui, rect, Layout::top_down(Align::Min));
+        theme::scroll_area()
+            .id_salt(("lyrics", id))
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(12.0);
+                for (i, Line { start, text }) in lines.iter().enumerate() {
+                    let text = if text.is_empty() {
+                        icons::MUSIC_NOTES
+                    } else {
+                        text
+                    };
+                    let color = match current {
+                        Some(line) if line == i => theme::TEXT,
+                        Some(line) if line > i => Color32::from_white_alpha(120),
+                        _ => Color32::from_white_alpha(155),
+                    };
+                    let text = ui.painter().layout(
+                        text.to_owned(),
+                        theme::bold(23.0),
+                        Color32::PLACEHOLDER,
+                        ui.available_width(),
+                    );
+                    let (row, response) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), text.size().y + 16.0),
+                        Sense::click(),
+                    );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text.text())
+                    });
+                    ui.painter().galley(row.min + vec2(0.0, 8.0), text, color);
+                    if i == target.1
+                        && let Some(animation) = scroll
+                    {
+                        ui.scroll_to_rect_animation(row, Some(Align::Center), animation);
+                    }
+                    if response.clicked() {
+                        chosen = Some(*start);
+                    }
+                }
+                ui.add_space(24.0);
+            });
+        if let Some(start) = chosen
+            && playback.ready
+        {
+            self.now_playing.browsed = None;
+            self.seek(start);
+        }
+    }
+
+    // --- queue --------------------------------------------------------
+
+    fn queue_pane(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let queue = self.queue.clone();
+        let upcoming = queue.tracks.get(queue.pos + 1..).unwrap_or_default();
+        let ui = &mut child(ui, rect, Layout::top_down(Align::Min));
+        if upcoming.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space((rect.height() / 2.0 - 30.0).max(0.0));
+                if queue.fetching {
+                    ui.spinner();
+                }
+                let text = if queue.fetching {
+                    "Buscando recomendações…"
+                } else {
+                    "Nada mais na fila"
+                };
+                ui.label(RichText::new(text).font(theme::bold(18.0)));
+            });
+            return;
+        }
+        let mut tapped = None;
+        theme::scroll_area()
+            // Start from the top again when another song plays.
+            .id_salt(("queue", queue.pos))
+            .auto_shrink(false)
+            .show_rows(
+                ui,
+                Self::track_row_height(true),
+                upcoming.len(),
+                |ui, range| {
+                    for i in range {
+                        if let Some(tap) = self.track_row(ui, &upcoming[i], true, Row::Queued) {
+                            tapped = Some((i, tap));
+                        }
+                    }
+                },
+            );
+        match tapped {
+            Some((i, RowTap::Play)) => self.jump_to(queue.pos + 1 + i),
+            Some((i, RowTap::Menu)) => self.menu = Some(upcoming[i].clone()),
+            Some((i, RowTap::Remove)) => {
+                self.engine.remove_from_queue(queue.pos + 1 + i);
+                self.queue = self.engine.queue();
+                ui.ctx().request_repaint();
+            }
+            None => {}
+        }
+    }
+}

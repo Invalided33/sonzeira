@@ -1,0 +1,206 @@
+# <img src="assets/icon.png" width="40" alt=""> Sonzeira
+
+Player de música para Android e computador, escrito em Rust com
+[egui](https://github.com/emilk/egui). Busca, toca, baixa e organiza músicas, sem
+conta e sem anúncios. Favoritas, playlists e downloads ficam só no aparelho.
+
+**[Baixar a última versão](https://github.com/Invalided33/sonzeira/releases/latest)**
+
+<p align="center">
+  <a href="docs/demo.mp4"><img src="docs/demo.webp" width="300" alt="Do início à busca, ao player, à letra e à fila"></a>
+</p>
+
+<p align="center"><sub>Gravado no app, sem cortes. Toque para abrir em mp4.</sub></p>
+
+| Início | Busca | Player | Letra | A seguir |
+|---|---|---|---|---|
+| ![Início](docs/inicio.webp) | ![Busca](docs/busca.webp) | ![Player](docs/player.webp) | ![Letra](docs/letra.webp) | ![A seguir](docs/fila.webp) |
+
+![A versão para computador](docs/desktop.webp)
+
+## O que faz
+
+- Mostra lançamentos e músicas em alta, álbuns e artistas.
+- Busca músicas, vídeos, artistas e álbuns.
+- Toca a faixa inteira no melhor áudio que o YouTube oferece sem conta Premium.
+- Continua com uma rádio a partir da música escolhida.
+- Avança e volta na barra do player, mesmo no que ainda não baixou.
+- Acompanha a letra. Tocar num verso leva a música até ele.
+- Mostra as próximas músicas, para escolher, adiantar ou remover.
+- Guarda favoritas e playlists, e baixa músicas com a letra para ouvir sem internet.
+- Toca com a tela apagada, com controles na notificação e na tela de bloqueio.
+- Atualiza a si mesmo.
+
+## Instalar
+
+**Android 8 ou mais novo:** baixe `Sonzeira.apk`, abra e autorize a instalação
+quando o Android pedir.
+
+**Windows 64 bits:** baixe `Sonzeira-windows-x64.exe` para uma pasta sua, como
+Documentos, e abra. O arquivo não tem assinatura digital, por isso o Windows pode
+avisar que não conhece o autor.
+
+**Linux e macOS:** devem funcionar [compilando](#compilar), mas não foram testados.
+
+### Atualizar
+
+O botão <kbd>⟳</kbd> no alto do Início procura uma versão nova. No computador ele
+fica no fim da barra lateral. O app também procura ao abrir, e o botão vira "Atualizar"
+quando encontra. Um toque baixa e instala, e a biblioteca continua no lugar. Na
+primeira vez, o Android pede autorização para o Sonzeira instalar apps.
+
+## Como funciona
+
+### Busca
+
+O app pergunta ao YouTube por músicas e por vídeos ao mesmo tempo, e alterna as
+duas respostas na lista. Depois pergunta ao YouTube Music o que é cada resultado.
+Ele responde com um tipo, e só esse tipo decide onde o resultado aparece:
+
+| Tipo no YouTube Music | O que é | Onde aparece |
+|---|---|---|
+| `ATV` | música lançada | Músicas |
+| `OMV` | clipe | Músicas |
+| `OFFICIAL_SOURCE_MUSIC` | outro vídeo oficial, como um show inteiro | Músicas |
+| os demais | envios de outras pessoas, podcasts | Vídeos |
+
+Duração e palavras do título não contam. O que o YouTube Music não consegue tocar
+fica fora da lista. Artistas e álbuns vêm do Deezer, e também as músicas quando o
+YouTube não responde. O código está em [`src/search.rs`](src/search.rs).
+
+### Áudio
+
+O Deezer fornece só o catálogo: nomes, capas e listas. O áudio vem do YouTube.
+Um resultado da busca já é uma gravação exata. Uma faixa de um álbum do Deezer
+precisa ser encontrada antes, por artista, título, versão e duração.
+
+O melhor formato é Opus, com cerca de 130 kbps e 48 kHz (itag 251). O app prefere a
+gravação original a dublagens e à variante com a dinâmica comprimida. Algumas
+gravações só existem em AAC. Essas começam depois de baixar inteiras.
+
+A transferência fica cerca de meio minuto à frente do que toca. Avançar leva a
+transferência direto ao novo ponto. Uma conexão que cai é retomada por até dois
+minutos, também na troca entre Wi-Fi e dados móveis.
+
+As letras vêm do [LRCLIB](https://lrclib.net/docs), que recebe título, artista,
+álbum e duração da música. Os tempos só são usados quando a duração bate, com até
+três segundos de diferença.
+
+### Redes que o YouTube recusa
+
+Em alguns endereços, muitas vezes o Wi-Fi de casa, o YouTube responde
+`LOGIN_REQUIRED` a toda música. O app tenta estes caminhos em ordem e lembra por
+30 minutos qual funcionou:
+
+1. **TCP**, como qualquer cliente HTTPS.
+2. **HTTP/3** ([`src/http3.rs`](src/http3.rs)). Em dezembro de 2026 o YouTube
+   aceitava por QUIC o que recusava por TCP no mesmo endereço.
+3. **Um túnel WireGuard** até o Cloudflare WARP ([`src/tunnel.rs`](src/tunnel.rs)),
+   usado só para o áudio. Roda dentro do app, sem root nem `VpnService`, e não
+   afeta outros apps. Fica desligado até a pessoa aceitar os termos da Cloudflare.
+
+Os dois desvios dependem do que o YouTube aceita, e isso pode mudar.
+
+### Atualização
+
+Cada versão publicada leva um `latest.json` com o número da versão, o tamanho e o
+SHA-256 de cada arquivo. O app lê esse arquivo pelo endereço fixo da última versão,
+que não tem o limite de consultas por hora da API do GitHub. Ele confere o que baixou
+e entrega ao instalador do Android, que só aceita um APK assinado com a mesma chave.
+No Windows, o app troca o próprio arquivo e abre de novo. O código está em
+[`src/updater.rs`](src/updater.rs).
+
+## Compilar
+
+### Computador
+
+Precisa de Rust, CMake e Ninja.
+
+```bash
+cargo run --release
+```
+
+### Android
+
+O script foi feito para o Git Bash no Windows. Usa o Android SDK em
+`C:\Android\sdk` com NDK 27.3.13750724 e build-tools 36, JDK 17, CMake, Ninja,
+Python 3 e cargo-apk2.
+
+```bash
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-apk2
+bash scripts/build-android.sh      # target/release/apk/esound-rs.apk
+```
+
+Na primeira vez o script cria uma chave em `release.keystore` e a senha em
+`signing.env`. Os dois ficam fora do Git. Guarde uma cópia deles: o Android só
+atualiza um app com outro assinado pela mesma chave.
+
+`ESOUND_SIMD=1` usa instruções SIMD no controle de volume e pede o Rust nightly
+indicado no script.
+
+### Publicar uma versão
+
+1. Mude `version` no `Cargo.toml` e descreva a versão no `CHANGELOG.md`.
+2. Faça commit e push.
+3. Rode `bash scripts/release.sh`.
+
+O script compila o APK e o `.exe`, escreve o `latest.json` e cria a release. Num fork,
+troque também `repository` no `Cargo.toml`: é lá que o app procura atualizações.
+
+## Código
+
+```
+src/
+  app.rs          telas, miniplayer, diálogos e estado
+  app/            player em tela cheia e testes da interface
+  engine.rs       tarefas de rede e disco, e os eventos para a interface
+  search.rs       o que a busca mostra
+  youtube.rs      YouTube e YouTube Music: busca, tipos, rádio e áudio
+  deezer.rs       catálogo
+  lyrics.rs       letras do LRCLIB
+  queue.rs        fila e rádio
+  source.rs       origem do áudio, caminhos de rede e transferência
+  http3.rs        pedidos por HTTP/3
+  tunnel.rs       WireGuard dentro do app
+  opus_source.rs  decodificação
+  player.rs       som no computador
+  player/         som no Android, foco de áudio e volume
+  media_session/  notificação, tela de bloqueio e instalador do Android
+  storage.rs      biblioteca em disco
+  updater.rs      atualização
+java/             atividade e serviço que o Android exige em Java
+scripts/          compilar, publicar e testar no aparelho
+```
+
+O pacote Android `com.esound.rs` e o crate `esound-rs` guardam o primeiro nome do
+projeto. Com outro, uma atualização seria instalada como um segundo app, vazio.
+
+## Testar
+
+```bash
+cargo test --lib                            # inclui a interface, sem janela nem rede
+cargo run --example smoke                   # catálogo e busca de verdade
+cargo run --example smoke -- "evidências"   # o que a busca lista
+cargo run --example radio -- J7p4bzqLvCw    # rádio de um vídeo
+cargo run --example youtube                 # do catálogo ao áudio decodificado
+cargo run --example youtube -- --network    # como o YouTube trata esta rede
+cargo bench                                 # buffer entre a rede e o decodificador
+```
+
+Com uma música tocando num emulador, estes medem se ela segue com a tela apagada e
+se volta depois de uma ligação:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-screen-off.ps1 -Serial emulator-5554
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-audio-focus.ps1 -Serial emulator-5554
+```
+
+## Avisos
+
+Projeto independente e educativo, sem ligação com YouTube, Google, Deezer, LRCLIB,
+Cloudflare ou eSound. Quem usa responde pelos termos desses serviços. Músicas,
+capas e letras pertencem a seus donos.
+
+A interface usa Fira Sans (SIL OFL) e ícones Phosphor (MIT). As licenças estão em
+[`assets/`](assets).

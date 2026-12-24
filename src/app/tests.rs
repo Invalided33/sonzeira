@@ -1,0 +1,446 @@
+//! The UI without a window, a network or a speaker. The tests find controls by
+//! the names that a screen reader would say, and tap or drag them.
+
+use super::now_playing::LyricsState;
+use super::*;
+use crate::lyrics::Lyrics;
+use egui::{Event, Pos2, vec2};
+
+const TOTAL: Duration = Duration::from_secs(200);
+
+pub(super) fn playback(track: &SavedTrack, position: Duration) -> Option<Playback> {
+    Some(Playback {
+        track: track.clone(),
+        position,
+        total: TOTAL,
+        paused: false,
+        loading: false,
+        ready: true,
+    })
+}
+
+/// Its audio is a file, so playing it needs no network either.
+fn track(id: u64) -> SavedTrack {
+    SavedTrack {
+        title: format!("Música {id}"),
+        artist: "Um artista com um nome bem comprido para uma linha só".into(),
+        local_path: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into()),
+        ..DzTrack {
+            id,
+            duration: 200,
+            ..Default::default()
+        }
+        .into()
+    }
+}
+
+struct Device {
+    ctx: egui::Context,
+    app: EsoundApp,
+    size: Vec2,
+    time: f64,
+    /// Name and place of everything on the screen.
+    widgets: Vec<(String, Rect)>,
+}
+
+impl Device {
+    /// The third of six songs is playing.
+    fn new(size: Vec2) -> Self {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let engine = Engine::new(ctx.clone()).unwrap();
+        // Nothing is saved here unless a test asks for it.
+        let store = Store::at(&std::env::temp_dir().join("esound-ui-test"));
+        let mut app = EsoundApp::with(&ctx, engine, store, None);
+        app.lib = Library::default();
+        app.home_loaded = true;
+        app.home_chart = (1..=30).map(track).collect();
+        app.engine.set_queue((1..=6).map(track).collect(), 2, false);
+        app.fake_position = Some(Duration::from_secs(12));
+        let lyrics = (0..20).map(|i| format!("[00:{:02}.00] Verso {i}\n", i * 3));
+        for id in 1..=6 {
+            let lyrics = Lyrics::parse(&lyrics.clone().collect::<String>());
+            let state = LyricsState::Ready(lyrics);
+            app.now_playing.lyrics.insert(id, state);
+        }
+        let mut device = Self {
+            ctx,
+            app,
+            size,
+            time: 0.0,
+            widgets: Vec::new(),
+        };
+        device.settle();
+        device
+    }
+
+    fn phone() -> Self {
+        Self::new(vec2(384.0, 832.0))
+    }
+
+    /// Draw once. Returns whether something is still moving.
+    fn frame(&mut self, events: Vec<Event>) -> bool {
+        self.time += 1.0 / 60.0;
+        self.app.queue = self.app.engine.queue();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let mut output = self.ctx.run_ui(input, |ui| self.app.draw(ui));
+        output.textures_delta.clear();
+        let tree = output.platform_output.accesskit_update.unwrap();
+        self.widgets = tree
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                let bounds = node.bounds()?;
+                let [left, top, right, bottom] =
+                    [bounds.x0, bounds.y0, bounds.x1, bounds.y1].map(|v| v as f32);
+                let rect = Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
+                Some((node.label().or(node.value())?.to_owned(), rect))
+            })
+            .collect();
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .is_zero()
+    }
+
+    /// Let animations finish.
+    fn settle(&mut self) {
+        let mut frames = 0;
+        while self.frame(Vec::new()) {
+            frames += 1;
+            assert!(frames < 300, "the UI never comes to rest");
+        }
+    }
+
+    fn find(&self, name: &str) -> Option<Rect> {
+        let named = |(label, _): &&(String, Rect)| label == name;
+        self.widgets.iter().rfind(named).map(|(_, rect)| *rect)
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+
+    fn tap(&mut self, name: &str) {
+        let names: Vec<_> = self.widgets.iter().map(|(name, _)| name).collect();
+        let place = self
+            .find(name)
+            .unwrap_or_else(|| panic!("no {name:?} in {names:?}"));
+        self.tap_at(place.center());
+    }
+
+    /// Tap a button that every row has.
+    fn tap_in_row(&mut self, row: &str, name: &str) {
+        let row = self.find(row).unwrap().center();
+        let buttons = self.widgets.iter().filter(|(label, _)| label == name);
+        let distance = |rect: &Rect| (rect.center().y - row.y).abs();
+        let nearest = buttons.min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)));
+        self.tap_at(nearest.unwrap().1.center());
+    }
+
+    fn tap_at(&mut self, pos: Pos2) {
+        self.frame(vec![Event::PointerMoved(pos), Self::button(pos, true)]);
+        self.frame(vec![Self::button(pos, false), Event::PointerGone]);
+        self.settle();
+    }
+
+    fn drag(&mut self, from: Pos2, by: Vec2) {
+        self.frame(vec![Event::PointerMoved(from), Self::button(from, true)]);
+        for step in 1..=10 {
+            let pos = from + by * (step as f32 / 10.0);
+            self.frame(vec![Event::PointerMoved(pos)]);
+        }
+        self.frame(vec![Self::button(from + by, false), Event::PointerGone]);
+        self.settle();
+    }
+
+    fn press(&mut self, key: egui::Key) {
+        self.frame(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        self.settle();
+    }
+
+    fn position(&self) -> u64 {
+        self.app.fake_position.unwrap().as_secs()
+    }
+
+    fn playing(&self) -> u64 {
+        self.app.engine.queue().current().unwrap().id
+    }
+}
+
+#[test]
+fn the_controls_fit_on_every_screen() {
+    for (width, height) in [
+        (320.0, 568.0),
+        (360.0, 640.0),
+        (384.0, 832.0),
+        (411.0, 731.0),
+        (568.0, 320.0),
+        (760.0, 520.0),
+        (832.0, 384.0),
+        (1040.0, 720.0),
+        (1920.0, 1080.0),
+    ] {
+        let mut device = Device::new(vec2(width, height));
+        let screen = Rect::from_min_size(Pos2::ZERO, device.size);
+        device.app.now_playing.open();
+        device.settle();
+        for pane in ["", "Letra", "A seguir"] {
+            if !pane.is_empty() {
+                device.tap(pane);
+            }
+            let controls: Vec<_> = [
+                "Fechar",
+                "Favoritar",
+                "Posição na música",
+                "Anterior",
+                "Pausar",
+                "Próxima",
+                "Letra",
+                "A seguir",
+            ]
+            .map(|name| (name, device.find(name).unwrap()))
+            .into();
+            for (i, (name, rect)) in controls.iter().enumerate() {
+                let place = format!("{name:?} at {rect:?} on {width}x{height}, {pane:?}");
+                assert!(screen.contains_rect(*rect), "{place}");
+                assert!(rect.width() >= 40.0 && rect.height() >= 28.0, "{place}");
+                for (other, rect2) in &controls[..i] {
+                    let common = rect.intersect(*rect2);
+                    assert!(!common.is_positive(), "{place} covers {other:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_position_can_be_changed_in_the_player() {
+    let mut device = Device::phone();
+    device.tap("Abrir o player");
+    let line = device.find("Posição na música").unwrap();
+    // Nothing moves until the finger lifts.
+    let start = line.left_center() + vec2(20.0, 0.0);
+    device.drag(start, vec2(line.width() / 2.0 - 20.0, 30.0));
+    assert_eq!(device.position(), 100);
+    device.tap("Posição na música");
+    assert_eq!(device.position(), 100);
+}
+
+#[test]
+fn lyrics_follow_the_song_and_lead_to_any_line() {
+    let mut device = Device::phone();
+    device.tap("Abrir o player");
+    // The line being sung is already below the cover, with the next one.
+    assert!(device.find("Verso 4").is_some() && device.find("Verso 5").is_some());
+    device.tap("Letra");
+    let height = |device: &Device, line| device.find(line).unwrap().center().y;
+    device.app.fake_position = Some(Duration::from_secs(24));
+    device.settle();
+    let middle = height(&device, "Verso 8");
+    device.app.fake_position = Some(Duration::from_secs(30));
+    device.settle();
+    assert!((height(&device, "Verso 10") - middle).abs() < 2.0);
+
+    device.tap("Verso 11");
+    assert_eq!(device.position(), 33);
+    assert!((height(&device, "Verso 11") - middle).abs() < 2.0);
+
+    // Whoever scrolls away gets some time to read.
+    device.app.now_playing.browse(device.time);
+    device.app.fake_position = Some(Duration::from_secs(39));
+    device.settle();
+    assert!(height(&device, "Verso 13") > middle + 60.0);
+    device.time += 4.0;
+    device.settle();
+    assert!((height(&device, "Verso 13") - middle).abs() < 2.0);
+
+    device.tap("Ver a capa");
+    assert!(device.find("Verso 16").is_none());
+}
+
+#[test]
+fn a_song_further_down_the_queue_can_be_chosen() {
+    let mut device = Device::phone();
+    device.tap("Abrir o player");
+    device.tap("A seguir");
+    assert!(device.find("Música 2").is_none(), "it already played");
+    device.tap("Música 5");
+    assert_eq!(device.playing(), 5);
+    device.tap("Música 6");
+    assert_eq!(device.playing(), 6);
+    assert!(device.find("Nada mais na fila").is_some());
+}
+
+#[test]
+fn songs_can_be_taken_out_of_the_queue() {
+    let mut device = Device::phone();
+    device.tap("Abrir o player");
+    device.tap("A seguir");
+    device.tap_in_row("Música 5", "Remover da fila");
+    assert!(device.find("Música 5").is_none());
+    assert_eq!(device.playing(), 3);
+    device.tap("Próxima");
+    assert_eq!(device.playing(), 4);
+    // The next row moves up, under the same finger.
+    let place = device.find("Remover da fila").unwrap().center();
+    device.tap_at(place);
+    assert!(device.find("Nada mais na fila").is_some());
+    device.tap("Próxima");
+    assert_eq!(device.playing(), 4);
+}
+
+#[test]
+fn results_tell_versions_of_a_song_apart() {
+    let mut device = Device::phone();
+    let version = |id, title: &str, album: &str| SavedTrack {
+        title: title.into(),
+        album: album.into(),
+        artist: "Dupla".into(),
+        ..track(id)
+    };
+    let video = SavedTrack {
+        youtube_id: Some("3mheNafgN80".into()),
+        ..version(3, "Ao vivo", "")
+    };
+    device.app.search_results.tracks = vec![
+        version(1, "Canção", "Canção"),
+        version(2, "Canção", "Um álbum"),
+        video,
+    ];
+    device.app.search_query = "canção".into();
+    device.app.submitted_query = "canção".into();
+    device.tap("Buscar");
+    for subtitle in ["Dupla", "Dupla  ·  Um álbum", "Dupla  ·  Vídeo"] {
+        assert!(device.find(subtitle).is_some(), "{subtitle}");
+    }
+}
+
+#[test]
+fn swipes_change_the_song_or_close_the_player() {
+    let mut device = Device::phone();
+    device.tap("Abrir o player");
+    let cover = egui::pos2(200.0, 250.0);
+    device.drag(cover, vec2(-150.0, 20.0));
+    assert_eq!(device.playing(), 4);
+    device.drag(cover, vec2(150.0, 20.0));
+    assert_eq!(device.playing(), 3);
+    // Too short to mean anything.
+    device.drag(cover, vec2(-30.0, 0.0));
+    device.drag(cover, vec2(0.0, 60.0));
+    assert_eq!(device.playing(), 3);
+    assert!(device.app.now_playing.is_open());
+    device.drag(cover, vec2(20.0, 300.0));
+    assert!(device.find("Abrir o player").is_some());
+    let mini = device.find("Abrir o player").unwrap();
+    device.drag(mini.center(), vec2(0.0, -100.0));
+    assert!(device.app.now_playing.is_open());
+    // A mouse can leave the window at the bottom.
+    device.drag(cover, vec2(0.0, 900.0));
+    device.tap("Abrir o player");
+    assert!(device.find("Letra").is_some());
+}
+
+#[test]
+fn back_closes_one_thing_at_a_time() {
+    let mut device = Device::phone();
+    device.app.lib.create_playlist("Festa");
+    device.tap("Biblioteca");
+    device.tap("Playlists");
+    device.tap("Festa");
+    device.tap("Abrir o player");
+    device.tap("Letra");
+    device.tap("Mais opções");
+    let state = |device: &Device| {
+        (
+            device.find("Adicionar à playlist").is_some(),
+            device
+                .find("Verso 4")
+                .is_some_and(|line| line.width() > 300.0),
+            device.app.now_playing.is_open(),
+            device.app.screen.clone(),
+        )
+    };
+    let playlist = Screen::Playlist(1);
+    assert_eq!(state(&device), (true, true, true, playlist.clone()));
+    for expected in [
+        (false, true, true, playlist.clone()),
+        (false, false, true, playlist.clone()),
+        (false, false, false, playlist),
+        (false, false, false, Screen::Library),
+        (false, false, false, Screen::Home),
+        (false, false, false, Screen::Home),
+    ] {
+        device.press(egui::Key::BrowserBack);
+        assert_eq!(state(&device), expected);
+    }
+}
+
+#[test]
+fn a_song_menu_works_from_any_list() {
+    let mut device = Device::phone();
+    let song = track(20);
+    device.app.menu = Some(song.clone());
+    device.settle();
+    device.tap("Tocar a seguir");
+    assert_eq!(device.app.engine.queue().next().unwrap().id, 20);
+    device.app.menu = Some(song.clone());
+    device.settle();
+    device.tap("Adicionar à playlist");
+    assert_eq!(device.app.add_target.as_ref().unwrap().id, 20);
+    // The song that plays cannot come after itself.
+    device.press(egui::Key::BrowserBack);
+    device.app.menu = Some(track(3));
+    device.settle();
+    assert!(device.find("Favoritar").is_some());
+    assert!(device.find("Tocar a seguir").is_none());
+}
+
+#[test]
+fn the_keyboard_does_not_cover_the_name_of_a_new_playlist() {
+    let mut device = Device::phone();
+    for i in 0..30 {
+        device.app.lib.create_playlist(&format!("Lista {i}"));
+    }
+    device.app.add_target = Some(track(7));
+    device.settle();
+    let create = device.find("Criar").unwrap();
+    assert!(create.bottom() < 0.4 * device.size.y, "{create:?}");
+    device.drag(create.center() - vec2(150.0, 0.0), Vec2::ZERO);
+    device.frame(vec![Event::Text("Festa".into())]);
+    device.press(egui::Key::Enter);
+    let list = device.app.lib.playlists.last().unwrap();
+    assert_eq!((list.name.as_str(), list.tracks[0].id), ("Festa", 7));
+    assert!(device.app.add_target.is_none());
+}
+
+#[test]
+fn the_update_button_waits_for_what_already_runs() {
+    let mut device = Device::phone();
+    let button = "Atualizar o app";
+    // The app looks when it starts, and says nothing without being asked.
+    device.app.update = UpdateState::Checking;
+    device.tap(button);
+    assert!(device.app.update_asked);
+    // A tap does not start over while the new version arrives.
+    device.app.update = UpdateState::Installing(Update::default(), 0.4);
+    device.settle();
+    device.tap(button);
+    assert!(matches!(device.app.update, UpdateState::Installing(_, 0.4)));
+}

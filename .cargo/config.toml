@@ -1,0 +1,24 @@
+# Per-target linker flags.
+#
+# `max-page-size=16384` makes the linker lay out ELF LOAD segments on
+# 16 KB boundaries. Android 15 ships devices (including the Samsung
+# A-series) whose kernel runs with 16 KB pages; such devices refuse to
+# load a `.so` whose LOAD alignment is 0x1000 (4 KB), which is the NDK
+# default. The flag is harmless on 4 KB-page devices — they just use
+# the file's larger alignment as-is.
+#
+# See https://developer.android.com/guide/practices/page-sizes.
+
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+# cmake-rs checks the target-specific toolchain before the global one.
+# Keep MSVC flags out of the Android NDK build.
+[env]
+CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = ".cargo/opus-msvc.cmake", relative = true }
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

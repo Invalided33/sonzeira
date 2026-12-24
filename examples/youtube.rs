@@ -1,0 +1,151 @@
+//! Verify the same match, fetch and decode paths used during playback.
+//!
+//! `cargo run --example youtube` tries up to three Deezer chart songs.
+//! `cargo run --example youtube -- --network` tells how YouTube treats this
+//! network over TCP and over HTTP/3.
+//! `cargo run --release --example youtube -- --tunnel` checks whether
+//! YouTube still accepts songs through the tunnel. It registers a temporary
+//! Cloudflare WARP device, which accepts
+//! <https://www.cloudflare.com/application/terms/>, and deletes it at the end.
+//! To inspect the recording selected independently of playback restrictions:
+//! `cargo run --example youtube -- --match-only "The Weeknd" "Blinding Lights" 202`
+
+use anyhow::{Context, ensure};
+use esound_rs::deezer::Deezer;
+use esound_rs::models::SavedTrack;
+use esound_rs::opus_source::{open_audio, open_audio_at};
+use esound_rs::source::{GrowingBuffer, YouTubeSource};
+use esound_rs::youtube::Innertube;
+use esound_rs::{http, tunnel};
+use std::time::{Duration, Instant};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("esound_rs=info"))
+        .init();
+    let http = http::client()?;
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    match args.as_slice() {
+        [] => {}
+        ["--network"] => return check_network(http).await,
+        ["--tunnel"] => {
+            let profile = tunnel::register_warp(&http).await?;
+            let result = check_tunnel(&http, profile.clone()).await;
+            tunnel::unregister_warp(&http, &profile)
+                .await
+                .context("delete the temporary WARP device")?;
+            println!("Deleted the temporary WARP device");
+            return result;
+        }
+        ["--match-only", artist, title, seconds] => {
+            let id = Innertube::new(http)
+                .match_track(artist, title, seconds.parse()?)
+                .await?;
+            println!("{artist} — {title} → {id}");
+            return Ok(());
+        }
+        _ => anyhow::bail!("expected --network, --tunnel or --match-only ARTIST TITLE SECONDS"),
+    }
+
+    let chart = Deezer::new(http.clone()).chart_tracks().await?;
+    let yt = YouTubeSource::new(http.clone())?;
+    let mut last_error = None;
+    for track in chart.iter().take(3) {
+        match check_stream(&yt, track).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("Stream check failed: {e:#}");
+                last_error = Some(e);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Deezer chart returned no tracks")))
+}
+
+/// Requests made together need separate connections, and each one is judged.
+async fn check_network(http: reqwest::Client) -> anyhow::Result<()> {
+    let routes = [
+        ("TCP", Innertube::new(http.clone())),
+        ("HTTP/3", Innertube::over_http3(http)?),
+    ];
+    for (name, yt) in routes {
+        let requests = (0..8).map(|_| yt.audio_stream("J7p4bzqLvCw"));
+        let results = futures::future::join_all(requests).await;
+        let accepted = results.iter().filter(|r| r.is_ok()).count();
+        let reason = results.into_iter().find_map(|r| r.err());
+        println!(
+            "{name}: {accepted} of 8 accepted{}",
+            reason.map_or(String::new(), |e| format!(" ({e:#})"))
+        );
+    }
+    Ok(())
+}
+
+async fn check_tunnel(http: &reqwest::Client, profile: tunnel::Profile) -> anyhow::Result<()> {
+    let route = tunnel::Tunnel::open(&profile).await?;
+    let direct = Innertube::new(http.clone());
+    let tunnelled = Innertube::new(route.client(http::builder()?)?);
+    let chart = Deezer::new(http.clone()).chart_tracks().await?;
+    let mut failed = 0;
+    for track in chart.iter().take(5) {
+        let id = direct
+            .match_track(&track.artist, &track.title, track.duration)
+            .await?;
+        let mut line = format!("{} — {}", track.artist, track.title);
+        for (route, yt) in [("direct", &direct), ("tunnel", &tunnelled)] {
+            let started = Instant::now();
+            let result = yt.audio_stream(&id).await;
+            failed += usize::from(route == "tunnel" && result.is_err());
+            line += &match result {
+                Ok(stream) => format!(" | {route}: {} {:?}", stream.bitrate, started.elapsed()),
+                Err(e) => format!(" | {route}: {e}"),
+            };
+        }
+        println!("{line}");
+    }
+    ensure!(failed == 0, "{failed} songs refused through the tunnel");
+    drop(route);
+
+    // Now the way the app does it, including a jump close to the end.
+    let yt = YouTubeSource::new(http.clone())?;
+    yt.set_tunnel(Some(profile));
+    let track = chart.first().context("empty chart")?;
+    check_stream(&yt, track).await
+}
+
+async fn check_stream(yt: &YouTubeSource, track: &SavedTrack) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let stream = yt.resolve_stream(track).await?;
+    println!(
+        "{} — {}: {} at {} b/s, resolved in {:?}",
+        track.artist,
+        track.title,
+        stream.mime,
+        stream.bitrate,
+        started.elapsed()
+    );
+    let total = stream.content_length as usize;
+    let started = Instant::now();
+    let buffer = GrowingBuffer::with_capacity(total);
+    yt.fetch(stream, &buffer).await?;
+    println!("Received {total} bytes in {:?}", started.elapsed());
+    for position in [
+        Duration::ZERO,
+        Duration::from_secs(track.duration.into()) * 9 / 10,
+    ] {
+        let mut audio = match position {
+            Duration::ZERO => open_audio(buffer.reader(), None)?,
+            _ => open_audio_at(buffer.reader(), position)?,
+        };
+        let (channels, rate) = (audio.channels(), audio.sample_rate());
+        let one_second = usize::from(channels.get()) * rate.get() as usize;
+        let decoded = audio.by_ref().take(one_second);
+        ensure!(
+            decoded.filter(|s| s.is_finite()).count() == one_second,
+            "failed to decode a second of audio at {position:?}"
+        );
+        println!("Decoded {channels} ch @ {rate} Hz at {position:?}");
+    }
+    Ok(())
+}
