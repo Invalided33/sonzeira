@@ -14,7 +14,7 @@ conta e sem anúncios. Favoritas, playlists e downloads ficam só no aparelho.
 
 | Início | Busca | Biblioteca | Player | Letra | A seguir |
 |---|---|---|---|---|---|
-| ![Início](docs/inicio.webp) | ![Busca](docs/busca.webp) | ![Biblioteca](docs/biblioteca.webp) | ![Player](docs/player.webp) | ![Letra](docs/letra.webp) | ![A seguir](docs/fila.webp) |
+| <img src="docs/inicio.webp" width="112" alt="Início"> | <img src="docs/busca.webp" width="112" alt="Busca"> | <img src="docs/biblioteca.webp" width="112" alt="Biblioteca"> | <img src="docs/player.webp" width="112" alt="Player"> | <img src="docs/letra.webp" width="112" alt="Letra"> | <img src="docs/fila.webp" width="112" alt="A seguir"> |
 
 ![A versão para computador](docs/desktop.webp)
 
