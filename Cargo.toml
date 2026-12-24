@@ -1,6 +1,6 @@
 [package]
 name = "esound-rs"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Music player for Android and desktop, in Rust and egui"
 # The app looks for updates in the releases there.
@@ -11,10 +11,6 @@ publish = false
 # the Android shared library (NativeActivity entry point).
 [lib]
 crate-type = ["rlib", "cdylib"]
-
-[features]
-# Only the stereo gain kernel requires nightly. The rest also builds on stable.
-portable-simd = []
 
 [dependencies]
 anyhow = "1.0.104"
@@ -28,6 +24,10 @@ eframe = { version = "0.37.0", default-features = false, features = ["default_fo
 egui = "0.37.0"
 egui_extras = { version = "0.37.0", features = ["image"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+# `image` uses it for JPEG as well, but can only get RGB from it.
+zune-jpeg = "0.5"
+# Views the pixels as bytes, as eframe does.
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 log = "0.4.35"
 # Checks downloaded updates. rustls uses it already.
 ring = "0.17"
@@ -35,13 +35,13 @@ ring = "0.17"
 # src/http.rs. Without an explicit configuration, `reqwest::Client::new()` panics.
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "gzip", "brotli", "query", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rodio = { version = "0.23.0", features = ["symphonia-aac", "symphonia-flac", "symphonia-isomp4", "symphonia-mkv", "symphonia-mp3", "symphonia-vorbis", "symphonia-wav"] }
 # Vendored libopus built by cmake-rs. Android uses the NDK toolchain
 # and Ninja. The desktop MSVC configuration is independent.
 opus-head-sys = "0.1"
-# symphonia core types (Packet, Decoder API). rodio re-exports what it
-# uses but not the mkv demuxer types we need to iterate packets.
-symphonia = { version = "0.5", default-features = false, features = ["mkv"] }
+# Every container, and every codec but Opus.
+symphonia = { version = "0.5", default-features = false, features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "opt-simd", "pcm", "vorbis", "wav"] }
+# Bounded queue between the decoder and the real-time thread of the output.
+rtrb = "0.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
@@ -64,8 +64,9 @@ smoltcp = { version = "0.14", default-features = false, features = [
 base64 = "0.22"
 rand_core = { version = "0.6", features = ["getrandom"] }
 
-# ---- Desktop-only: certificates checked by the system + env logger
+# ---- Desktop-only: audio output, certificates checked by the system, env logger
 [target.'cfg(not(target_os = "android"))'.dependencies]
+cpal = "0.18"
 rustls-platform-verifier = "0.7"
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
 env_logger = "0.11.11"
@@ -79,14 +80,12 @@ webpki-roots = "0.26"
 eframe = { version = "0.37.0", default-features = false, features = ["android-native-activity", "default_fonts", "glow"] }
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.14"
-# cpal (the rodio default audio backend) crashes in NativeActivity on recent
-# Android because it does JNI calls expecting a full Java classloader context.
+# cpal crashes in NativeActivity on recent Android because it does JNI calls
+# expecting a full Java classloader context.
 # Oboe is Google's native C++ audio library and ships as a static lib with
 # precompiled bindings for aarch64/x86_64; the default feature set has no
 # JNI dependency at all, so it works fine from a plain NativeActivity.
 oboe = { version = "0.6", default-features = false }
-# Bounded PCM queue between the decoder and Oboe's real-time callback.
-rtrb = "0.3"
 # JNI bindings used by `media_session.rs` to drive a MediaSession and a
 # MediaStyle notification (lock-screen / notification shade transport
 # controls). jni-min-helper ships a prebuilt DEX that subclasses
@@ -105,15 +104,15 @@ ndk-context = "0.1"
 package = "com.esound.rs"
 # arm64-v8a for every modern phone, x86_64 so the app also runs natively on
 # standard Android Studio emulators (which otherwise fall back to the SDK's
-# ARM-on-x86 binary translator, whose JNI handling panics inside cpal and
-# the android-activity glue).
+# ARM-on-x86 binary translator, whose JNI handling panics inside the
+# android-activity glue).
 build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
 strip = "strip"
 java_sources = "java"
 resources = "res"
 include_cplusplus_shared = true
 
-# min 26 (Android 8.0): required by AAudio, the audio backend cpal/rodio links.
+# min 26 (Android 8.0): required by AAudio, which Oboe uses.
 [package.metadata.android.sdk]
 min_sdk_version = 26
 target_sdk_version = 34
@@ -192,14 +191,14 @@ name = "android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION"
 opt-level = 3
 # `fat` LTO + a single codegen unit let rustc inline across the crate
 # graph; pays off on hot paths that cross crate boundaries (serde +
-# futures combinators on the fetch path, rodio/symphonia inside the
+# futures combinators on the fetch path, symphonia inside the
 # decoder). Build time roughly triples vs `thin`, which we accept on
 # release-only.
 lto = "fat"
 codegen-units = 1
 strip = true
 
-# Criterion for micro-benchmarks of the buffer behind playback.
+# For `benches/micro.rs`.
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["plotters", "cargo_bench_support"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

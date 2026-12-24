@@ -428,6 +428,12 @@ impl Default for GrowingBuffer {
 }
 
 impl GrowingBuffer {
+    /// How many buffers and readers share this audio.
+    #[cfg(test)]
+    pub(crate) fn owners(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+
     pub fn new() -> Self {
         Self::with_capacity(0)
     }
@@ -1239,15 +1245,13 @@ mod transfer_tests {
     /// everything in between, one small range after another.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_forward_seek_plays_without_downloading_the_gap() {
-        use crate::opus_source::{open_audio, open_audio_at, test_webm};
+        use crate::audio::{Audio, difference, rest, test_webm};
         let file = test_webm(60);
         let total = file.len() as u64;
         assert!(total > 4 * (READ_AHEAD + PLAY_RANGE), "{total} bytes");
-        let expected: Vec<f32> = open_audio(GrowingBuffer::from_vec(file.clone()).reader(), None)
-            .unwrap()
-            .skip(52 * 48_000 * 2)
-            .take(48_000)
-            .collect();
+        let whole = GrowingBuffer::from_vec(file.clone());
+        let expected = rest(&mut Audio::open(whole.reader()).unwrap());
+        let expected = &expected[52 * 48_000..][..24_000];
         let (url, requests) = serve(file, |_, _| Reply::Whole);
         let buffer = GrowingBuffer::for_playback(total as usize);
         let playing = buffer.clone();
@@ -1257,23 +1261,23 @@ mod transfer_tests {
             );
         let player = buffer.clone();
         let heard = tokio::task::spawn_blocking(move || {
-            let mut start = open_audio(player.reader(), None).unwrap();
-            assert!(start.nth(48_000).is_some());
-            let source = open_audio_at(player.reader(), Duration::from_secs(52)).unwrap();
+            let mut start = Audio::open(player.reader()).unwrap();
+            assert!((0..25).all(|_| start.read().is_some()));
+            let mut audio = Audio::open_at(player.reader(), Duration::from_secs(52)).unwrap();
             // The old decoder is not left waiting for its next bytes.
-            assert!(start.count() < 52 * 48_000 * 2);
-            source.take(48_000).collect::<Vec<f32>>()
+            assert!(rest(&mut start).len() < 52 * 48_000);
+            let mut heard = Vec::new();
+            while heard.len() < 24_000 {
+                heard.extend_from_slice(audio.read().unwrap());
+            }
+            heard
         });
         let heard = timeout(Duration::from_secs(20), heard)
             .await
             .unwrap()
             .unwrap();
-        let error = heard
-            .iter()
-            .zip(&expected)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
-        assert!(heard.len() == expected.len() && error < 0.02, "{error}");
+        let error = difference(&heard, expected);
+        assert!(error < 0.02, "{error}");
         let requests = requests.lock().unwrap();
         let skipped = READ_AHEAD + 2 * PLAY_RANGE..total * 3 / 4 - PLAY_RANGE;
         assert!(

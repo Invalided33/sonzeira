@@ -11,9 +11,9 @@
 //! `cargo run --example youtube -- --match-only "The Weeknd" "Blinding Lights" 202`
 
 use anyhow::{Context, ensure};
+use esound_rs::audio::Audio;
 use esound_rs::deezer::Deezer;
 use esound_rs::models::SavedTrack;
-use esound_rs::opus_source::{open_audio, open_audio_at};
 use esound_rs::source::{GrowingBuffer, YouTubeSource};
 use esound_rs::youtube::Innertube;
 use esound_rs::{http, tunnel};
@@ -134,18 +134,15 @@ async fn check_stream(yt: &YouTubeSource, track: &SavedTrack) -> anyhow::Result<
         Duration::ZERO,
         Duration::from_secs(track.duration.into()) * 9 / 10,
     ] {
-        let mut audio = match position {
-            Duration::ZERO => open_audio(buffer.reader(), None)?,
-            _ => open_audio_at(buffer.reader(), position)?,
-        };
-        let (channels, rate) = (audio.channels(), audio.sample_rate());
-        let one_second = usize::from(channels.get()) * rate.get() as usize;
-        let decoded = audio.by_ref().take(one_second);
-        ensure!(
-            decoded.filter(|s| s.is_finite()).count() == one_second,
-            "failed to decode a second of audio at {position:?}"
-        );
-        println!("Decoded {channels} ch @ {rate} Hz at {position:?}");
+        let mut audio = Audio::open_at(buffer.reader(), position)?;
+        let mut decoded = 0;
+        while decoded < audio.rate() as usize {
+            let frames = audio.read().context("less than a second of audio")?;
+            let finite = frames.as_flattened().iter().all(|s| s.is_finite());
+            ensure!(finite, "damaged audio at {position:?}");
+            decoded += frames.len();
+        }
+        println!("Decoded a second at {} Hz from {position:?}", audio.rate());
     }
     Ok(())
 }

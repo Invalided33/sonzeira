@@ -11,6 +11,7 @@ use jni::objects::{JObject, JValue};
 use jni::refs::Global;
 use jni::{Env, jni_sig, jni_str};
 use jni_min_helper::{BroadcastReceiver, jni_with_env};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -89,14 +90,6 @@ pub fn attach_skip_callback(
 ) {
     let _ = ON_NEXT.set(Box::new(on_next));
     let _ = ON_PREV.set(Box::new(on_prev));
-}
-
-/// Natural completion is handled by the engine even while egui sleeps.
-/// It is not a button press and must not enqueue an extra transport event.
-pub(crate) fn next_on_completion() {
-    if let Some(next) = ON_NEXT.get() {
-        next();
-    }
 }
 
 // ------------------------------------------------------------------------
@@ -474,6 +467,25 @@ pub extern "system" fn Java_com_esound_rs_EsoundActivity_onInstallResult(
     status: jni::sys::jint,
 ) {
     crate::updater::finish_install(status);
+}
+
+static KEYBOARD_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn keyboard_open() -> bool {
+    KEYBOARD_OPEN.load(Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_esound_rs_EsoundActivity_onKeyboardChanged(
+    _env: *mut jni::sys::JNIEnv,
+    _cls: jni::sys::jclass,
+    open: jni::sys::jboolean,
+) {
+    KEYBOARD_OPEN.store(open, Ordering::Relaxed);
+    // Nothing else wakes the window for this.
+    if let Some(ctx) = CTX.get() {
+        ctx.request_repaint();
+    }
 }
 
 pub(crate) fn request_audio_focus(id: i64) -> i32 {

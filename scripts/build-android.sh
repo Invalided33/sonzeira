@@ -26,14 +26,6 @@
 
 set -euo pipefail
 
-# ESOUND_SIMD=1 builds the portable SIMD volume kernel with a pinned nightly.
-# rustup target add --toolchain nightly-2026-12-15 aarch64-linux-android x86_64-linux-android
-features=()
-if [[ "${ESOUND_SIMD:-0}" == 1 ]]; then
-    export RUSTUP_TOOLCHAIN=nightly-2026-12-15
-    features=(--features portable-simd)
-fi
-
 # --- toolchain locations (edit if yours differ) -------------------------
 
 export ANDROID_HOME="${ANDROID_HOME:-C:\\Android\\sdk}"
@@ -91,6 +83,8 @@ export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 # --- build --------------------------------------------------------------
 
 cd "$(dirname "$0")/.."
+# Installs the toolchain of rust-toolchain.toml as well, if it is not there yet.
+rustup target add aarch64-linux-android x86_64-linux-android
 source scripts/remap-paths.sh
 export RUSTFLAGS="$RUSTFLAGS $(remap_paths)"
 
@@ -112,8 +106,8 @@ fi
 # toolchain file) gets the right value for each one. Doing both via a
 # single `cargo apk2 build` can mix cmake flags from one ABI into the
 # other.
-ANDROID_ABI=arm64-v8a cargo build --target aarch64-linux-android --lib --release "${features[@]}"
-ANDROID_ABI=x86_64    cargo build --target x86_64-linux-android  --lib --release "${features[@]}"
+ANDROID_ABI=arm64-v8a cargo build --target aarch64-linux-android --lib --release
+ANDROID_ABI=x86_64    cargo build --target x86_64-linux-android  --lib --release
 
 # cargo-apk2 reuses its javac output directory. Drop only compiled classes
 # from our own package so deleted Java sources cannot linger in the DEX.
@@ -122,7 +116,7 @@ rm -f -- target/release/apk/classes/com/esound/rs/*.class
 # Package the resulting libraries into a signed APK. This step
 # itself only touches Rust artifacts already on disk; no new C code
 # gets compiled here.
-ANDROID_ABI=arm64-v8a cargo apk2 build --lib --release "${features[@]}"
+ANDROID_ABI=arm64-v8a cargo apk2 build --lib --release
 
 # --- 16 KB page-size post-processing -------------------------------
 #

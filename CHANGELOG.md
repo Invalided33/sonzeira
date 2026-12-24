@@ -1,5 +1,18 @@
 # Novidades
 
+## 0.3.0
+
+- **Busca nas favoritas e nos downloads**, pelo nome da música, do artista ou do
+  álbum. Os acentos não fazem diferença.
+- Os campos de busca e o de criar playlist agora são iguais em todo o app.
+- No Android, o botão de voltar fecha o teclado e o campo deixa de ficar
+  selecionado.
+- **Menos processador para tocar.** No emulador do Android, o app gasta 53% menos
+  com o miniplayer na tela, 31% menos com o player aberto e 16% menos com a tela
+  apagada. No computador, gasta 55% menos.
+- No Android, a próxima música começa logo que a anterior acaba. Antes podia haver
+  até um segundo de silêncio.
+
 ## 0.2.1
 
 - No Android, o app avisa que vai fechar para atualizar.

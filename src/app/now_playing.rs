@@ -485,6 +485,9 @@ impl EsoundApp {
             return;
         };
         let next = line_at(lines, playback.position).map_or(0, |line| line + 1);
+        if let Some(line) = lines.get(next) {
+            playback.draw_at(ui.ctx(), line.start.as_secs_f32());
+        }
         let open = ui
             .interact(rect, ui.make_persistent_id("preview"), Sense::click())
             .on_hover_text("Ver a letra");
@@ -607,6 +610,9 @@ impl EsoundApp {
             return;
         };
         let current = line_at(lines, playback.position);
+        if let Some(line) = lines.get(current.map_or(0, |line| line + 1)) {
+            playback.draw_at(ui.ctx(), line.start.as_secs_f32());
+        }
 
         let scrolls = ui.rect_contains_pointer(rect)
             && ui.input(|i| {
@@ -618,12 +624,16 @@ impl EsoundApp {
             player.browsed = Some(now);
         }
         // A paused song leaves time to read on.
-        if player
-            .browsed
-            .is_some_and(|at| now - at > BROWSE && !playback.paused)
+        if let Some(at) = player.browsed
+            && !playback.paused
         {
-            player.browsed = None;
-            player.followed = Some((id, usize::MAX));
+            if now - at > BROWSE {
+                player.browsed = None;
+                player.followed = Some((id, usize::MAX));
+            } else {
+                let rest = at + BROWSE - now;
+                ui.ctx().request_repaint_after_secs(rest as f32 + 0.01);
+            }
         }
         let target = (id, current.unwrap_or(0));
         let scroll = if player.browsed.is_some() || player.followed == Some(target) {

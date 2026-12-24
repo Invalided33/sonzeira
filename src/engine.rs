@@ -2,10 +2,12 @@
 //! network/disk work off the UI thread, and reports results back through a
 //! channel. The UI drains [`Engine::poll`] every frame.
 
+use crate::audio::file_duration;
+use crate::cover::Cover;
 use crate::deezer::Deezer;
 use crate::lyrics::{self, Lyrics};
 use crate::models::*;
-use crate::opus_source::file_duration;
+use crate::player::PlayerRemote;
 use crate::queue::QueueSnapshot;
 use crate::search;
 use crate::source::{self, GrowingBuffer, Playable, YouTubeSource};
@@ -18,14 +20,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
-
-/// Artwork, decoded off the UI thread.
-pub struct Cover {
-    pub image: egui::ColorImage,
-    /// As downloaded, for the Android notification.
-    pub bytes: bytes::Bytes,
-    pub tint: egui::Color32,
-}
 
 /// A result produced by a background task, consumed by the UI.
 pub enum Event {
@@ -45,17 +39,7 @@ pub enum Event {
     Cover(String, Option<Cover>),
     /// `None` when the lyrics service does not know the track.
     Lyrics(u64, anyhow::Result<Option<Lyrics>>),
-    /// A playable audio source ready to hand to the player. The
-    /// buffer may still be filling in the background — the player's
-    /// reader-side reads briefly block when they reach the live
-    /// edge. Keeping the `GrowingBuffer` (rather than a
-    /// `GrowingReader`) here lets the player stash it in its shared
-    /// state so `seek` can rebuild a decoder at any offset without
-    /// re-fetching the audio. The last field is where to start.
-    #[cfg(not(target_os = "android"))]
-    AudioReady(SavedTrack, GrowingBuffer, Duration),
-    /// Android installed the source already. The UI only mirrors metadata.
-    #[cfg(target_os = "android")]
+    /// The player has the track already. The UI only mirrors metadata.
     Playing(SavedTrack, Option<Duration>),
     PlaybackStarted,
     PlaybackFailed(anyhow::Error),
@@ -130,8 +114,7 @@ pub struct EngineHandle {
     ctx: egui::Context,
     queue: Arc<std::sync::Mutex<QueueSnapshot>>,
     downloads: Arc<std::sync::Mutex<DownloadIndex>>,
-    #[cfg(target_os = "android")]
-    player_remote: Arc<std::sync::Mutex<Option<crate::player::PlayerRemote>>>,
+    player_remote: Arc<std::sync::Mutex<Option<PlayerRemote>>>,
     pending_play: PlaybackSlot,
 }
 
@@ -199,7 +182,6 @@ impl EngineHandle {
     /// are resolved only for full-length recordings.
     fn start_play(&self, track: SavedTrack, start: Duration) {
         let (yt, tx, ctx) = (self.yt.clone(), self.tx.clone(), self.ctx.clone());
-        #[cfg(target_os = "android")]
         let remote_slot = self.player_remote.clone();
         // Rapid taps, including Next from the lock screen, must not let
         // a slower search replace the most recent track.
@@ -219,7 +201,6 @@ impl EngineHandle {
             previous.abort();
         }
         // Do not keep playing the previous song behind an unavailable one.
-        #[cfg(target_os = "android")]
         if let Some(remote) = remote_slot.lock().unwrap().as_ref() {
             remote.clear_source();
             crate::media_session::refresh_playback();
@@ -241,15 +222,14 @@ impl EngineHandle {
                     .map(str::to_owned);
             }
             let result = Self::load_buffer(yt, &track, &active).await;
-            #[cfg(target_os = "android")]
             let result = result.and_then(|buffer| {
                 let remote = remote_slot
                     .lock()
                     .unwrap()
                     .clone()
                     .context("Audio output unavailable")?;
-                let prepared = crate::player::PlayerRemote::prepare_source(&track, buffer)
-                    .context("Playback error")?;
+                let prepared =
+                    PlayerRemote::prepare_source(&track, buffer).context("Playback error")?;
                 Ok((remote, prepared))
             });
 
@@ -267,13 +247,9 @@ impl EngineHandle {
                     if let Some(task) = current.transfer.take() {
                         task.abort();
                     }
-                    #[cfg(target_os = "android")]
                     crate::media_session::hide();
                     Event::PlaybackFailed(e)
                 }
-                #[cfg(not(target_os = "android"))]
-                Ok(buffer) => Event::AudioReady(track, buffer, start),
-                #[cfg(target_os = "android")]
                 Ok((remote, prepared)) => {
                     let total = remote.install_source(prepared);
                     if !start.is_zero() {
@@ -385,8 +361,7 @@ pub struct Engine {
     /// (so background Next/Prev actually start the next track even
     /// when the egui UI loop is suspended). Installed by the app
     /// after it creates the `Player`.
-    #[cfg(target_os = "android")]
-    player_remote: Arc<std::sync::Mutex<Option<crate::player::PlayerRemote>>>,
+    player_remote: Arc<std::sync::Mutex<Option<PlayerRemote>>>,
     pending_play: PlaybackSlot,
 }
 
@@ -410,8 +385,7 @@ impl Engine {
             ctx,
             queue: Arc::new(std::sync::Mutex::new(QueueSnapshot::default())),
             downloads: Arc::default(),
-            #[cfg(target_os = "android")]
-            player_remote: Arc::new(std::sync::Mutex::new(None)),
+            player_remote: Arc::default(),
             pending_play: Arc::default(),
         })
     }
@@ -461,9 +435,8 @@ impl Engine {
 
     /// Install an audio sink the engine can push decoded sources to
     /// without hopping through the UI thread. Called from
-    /// `EsoundApp::new` once the Oboe player is up.
-    #[cfg(target_os = "android")]
-    pub fn set_player_remote(&self, remote: crate::player::PlayerRemote) {
+    /// `EsoundApp::new` once the player is up.
+    pub fn set_player_remote(&self, remote: PlayerRemote) {
         *self.player_remote.lock().unwrap() = Some(remote);
     }
 
@@ -479,7 +452,6 @@ impl Engine {
             ctx: self.ctx.clone(),
             queue: self.queue.clone(),
             downloads: self.downloads.clone(),
-            #[cfg(target_os = "android")]
             player_remote: self.player_remote.clone(),
             pending_play: self.pending_play.clone(),
         }
@@ -659,22 +631,9 @@ impl Engine {
                     .bytes()
                     .await
                     .ok()?;
-                tokio::task::spawn_blocking(move || {
-                    let image = image::load_from_memory(&bytes).ok()?;
-                    let size = [image.width() as usize, image.height() as usize];
-                    let image = match image {
-                        image::DynamicImage::ImageRgb8(rgb) => {
-                            egui::ColorImage::from_rgb(size, &rgb)
-                        }
-                        other => {
-                            egui::ColorImage::from_rgba_unmultiplied(size, &other.into_rgba8())
-                        }
-                    };
-                    let tint = crate::theme::tint(&image);
-                    Some(Cover { image, bytes, tint })
-                })
-                .await
-                .ok()?
+                tokio::task::spawn_blocking(move || Cover::decode(bytes))
+                    .await
+                    .ok()?
             }
             .await;
             Engine::emit(&tx, &ctx, Event::Cover(url, cover));
@@ -791,9 +750,18 @@ mod tests {
         }
     }
 
+    /// An engine whose player nobody hears, and a downloaded second of audio.
+    fn offline(name: &str) -> (Engine, Option<String>) {
+        let engine = Engine::new(egui::Context::default()).unwrap();
+        engine.set_player_remote(PlayerRemote::silent());
+        let path = std::env::temp_dir().join(format!("sonzeira-{name}.webm"));
+        std::fs::write(&path, crate::audio::test_webm(1)).unwrap();
+        (engine, Some(path.to_string_lossy().into_owned()))
+    }
+
     #[test]
     fn next_uses_shared_download_without_changing_radio_identity_or_order() {
-        let engine = Engine::new(egui::Context::default()).unwrap();
+        let (engine, file) = offline("next");
         let remote = engine.handle();
         let radio: SavedTrack = crate::youtube::Recommendation {
             video_id: "fHI8X4OXluQ".into(),
@@ -806,7 +774,7 @@ mod tests {
         .into();
         let mut saved = radio.clone();
         saved.id = 42;
-        saved.local_path = Some(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into());
+        saved.local_path = file;
         // A fixed queue exercises the notification's Next path with no refill
         // request. This handle predates the index update, like a sleeping UI.
         let seed: SavedTrack = DzTrack::default().into();
@@ -815,7 +783,7 @@ mod tests {
         assert!(remote.media_next());
         let receive = || engine.rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(receive(), Event::PlaybackStarted));
-        let Event::AudioReady(track, ..) = receive() else {
+        let Event::Playing(track, _) = receive() else {
             panic!("expected the local file");
         };
         assert_eq!(track.local_path, saved.local_path);
@@ -826,15 +794,13 @@ mod tests {
 
     #[test]
     fn late_radio_advance_cannot_replace_a_new_selection() {
-        let engine = Engine::new(egui::Context::default()).unwrap();
+        let (engine, file) = offline("late");
         let mut selected: SavedTrack = DzTrack {
             id: 42,
             ..Default::default()
         }
         .into();
-        // Desktop sends the raw buffer to the UI. No decoder or network
-        // is needed to exercise playback publication and ordering.
-        selected.local_path = Some(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into());
+        selected.local_path = file;
         let stale: SavedTrack = DzTrack {
             id: 7,
             ..Default::default()
@@ -845,7 +811,7 @@ mod tests {
         engine.handle().start_play(stale, Duration::ZERO);
         let receive = || engine.rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(receive(), Event::PlaybackStarted));
-        assert!(matches!(receive(), Event::AudioReady(track, ..) if track.id == 42));
+        assert!(matches!(receive(), Event::Playing(track, _) if track.id == 42));
         assert!(engine.poll().is_empty());
     }
 }

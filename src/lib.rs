@@ -1,4 +1,4 @@
-#![cfg_attr(feature = "portable-simd", feature(portable_simd))]
+#![feature(portable_simd)]
 
 //! Sonzeira — a Rust/egui music player: browse, search, play, favorite,
 //! download and build playlists. The crate and the Android package keep its
@@ -9,6 +9,8 @@
 //! the network and disk work between them.
 
 pub mod app;
+pub mod audio;
+pub mod cover;
 pub mod deezer;
 pub mod engine;
 pub mod http;
@@ -17,10 +19,10 @@ pub mod icons;
 pub mod lyrics;
 pub mod media_session;
 pub mod models;
-pub mod opus_source;
 pub mod player;
 pub mod queue;
 pub mod search;
+pub mod simd;
 pub mod source;
 pub mod storage;
 pub mod theme;

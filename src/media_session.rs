@@ -139,6 +139,14 @@ pub fn move_to_background() {
     }
 }
 
+/// Whether Android's on-screen keyboard is open. Never on desktop.
+pub fn keyboard_open() -> bool {
+    #[cfg(target_os = "android")]
+    return android_impl::keyboard_open();
+    #[cfg(not(target_os = "android"))]
+    false
+}
+
 /// While `on`, the screen does not turn off by itself. No-op on desktop.
 pub fn keep_screen_on(on: bool) {
     #[cfg(target_os = "android")]
@@ -151,17 +159,20 @@ pub fn keep_screen_on(on: bool) {
     }
 }
 
-/// Attach the Android audio player to the media session so the
+/// Attach the audio player to the media session so the
 /// broadcast receiver can toggle pause/resume synchronously, without
 /// waiting for the egui UI loop (which suspends when the activity is
-/// in background). Desktop builds get a no-op.
-#[cfg(target_os = "android")]
+/// in background). No-op on desktop.
 pub fn attach_player(remote: crate::player::PlayerRemote) {
-    android_impl::attach_player(remote);
+    #[cfg(target_os = "android")]
+    {
+        android_impl::attach_player(remote);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = remote;
+    }
 }
-
-#[cfg(not(target_os = "android"))]
-pub fn attach_player(_remote: ()) {}
 
 /// Attach the egui `Context` so the media session can call
 /// `request_repaint` after a transport event — this keeps the UI's
@@ -239,6 +250,20 @@ pub(crate) use android_impl::install_update;
 
 #[cfg(target_os = "android")]
 pub(crate) use android_impl::{
-    abandon_audio_focus, next_on_completion, refresh_playback, refresh_position,
-    request_audio_focus,
+    abandon_audio_focus, refresh_playback, refresh_position, request_audio_focus,
 };
+#[cfg(not(target_os = "android"))]
+pub(crate) use desktop::{
+    abandon_audio_focus, refresh_playback, refresh_position, request_audio_focus,
+};
+
+/// Every program may play at any time, and no notification shows the song.
+#[cfg(not(target_os = "android"))]
+mod desktop {
+    pub fn request_audio_focus(_id: i64) -> i32 {
+        1
+    }
+    pub fn abandon_audio_focus() {}
+    pub fn refresh_playback() {}
+    pub fn refresh_position() {}
+}

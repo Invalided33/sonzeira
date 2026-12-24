@@ -5,9 +5,7 @@
 //! stay distinctive). The accent is used sparingly — for the active nav
 //! item, the current track, favorite hearts, and the progress bar fill.
 
-use egui::{
-    Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Rgba, Stroke,
-};
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Stroke};
 use std::sync::Arc;
 
 // --- palette ----------------------------------------------------------
@@ -32,42 +30,6 @@ pub const TEXT_FAINT: Color32 = Color32::from_rgb(149, 146, 166);
 
 pub fn bold(size: f32) -> egui::FontId {
     egui::FontId::new(size, FontFamily::Name("Fira Bold".into()))
-}
-
-/// The strongest colour of a cover, dark enough for white and grey text.
-pub fn tint(cover: &ColorImage) -> Color32 {
-    // Sum the pixels of each hue, weighted by how vivid they are. Most covers
-    // show faces, whose large and pale areas would win otherwise.
-    const HUES: usize = 24;
-    let mut hues = [[0.0f32; 4]; HUES];
-    let step = (cover.pixels.len() / 4096).max(1);
-    for &pixel in cover.pixels.iter().step_by(step) {
-        let hsva = egui::epaint::Hsva::from(pixel);
-        let vivid = hsva.s * hsva.s * hsva.v.sqrt();
-        let color = Rgba::from(pixel);
-        let hue = &mut hues[(hsva.h * HUES as f32) as usize % HUES];
-        for (sum, part) in hue.iter_mut().zip([color.r(), color.g(), color.b(), 1.0]) {
-            *sum += part * vivid;
-        }
-    }
-    // A colour can lie across the border between two hues.
-    let around = |hue: usize| {
-        let near = [hue + HUES - 1, hue, hue + 1].map(|hue| hues[hue % HUES]);
-        std::array::from_fn(|part| near.iter().map(|sums| sums[part]).sum())
-    };
-    let [r, g, b, weight]: [f32; 4] = (0..HUES)
-        .map(around)
-        .max_by(|a: &[f32; 4], b| a[3].total_cmp(&b[3]))
-        .unwrap_or_default();
-    let samples = cover.pixels.len().div_ceil(step) as f32;
-    if weight < samples * 0.01 {
-        return BG_ELEV;
-    }
-    let luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / weight;
-    let scale = luminance.clamp(0.03, 0.07) / luminance.max(1e-4);
-    let grey = luminance * scale;
-    let [r, g, b] = [r, g, b].map(|sum| egui::lerp(grey..=sum / weight * scale, 0.85).min(1.0));
-    Rgba::from_rgb(r, g, b).into()
 }
 
 /// The app's icon. Android has the same one in `res`.
@@ -220,6 +182,7 @@ fn install_visuals(ctx: &egui::Context) {
 
         v.selection.bg_fill = ACCENT_DIM;
         v.selection.stroke = Stroke::new(1.0, ACCENT);
+        v.text_cursor.stroke.color = ACCENT;
         v.hyperlink_color = ACCENT;
         v.window_stroke = Stroke::new(1.0, BORDER);
 
@@ -227,47 +190,4 @@ fn install_visuals(ctx: &egui::Context) {
         style.spacing.button_padding = egui::vec2(12.0, 8.0);
         style.spacing.interact_size = egui::vec2(28.0, 28.0);
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn luminance(color: Color32) -> f32 {
-        let c = Rgba::from(color);
-        0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
-    }
-
-    #[test]
-    fn text_reads_well_on_any_cover() {
-        for r in [0, 40, 128, 255] {
-            for g in [0, 40, 128, 255] {
-                for b in [0, 40, 128, 255] {
-                    let cover = ColorImage::filled([8, 8], Color32::from_rgb(r, g, b));
-                    let tint = tint(&cover);
-                    let contrast = (luminance(TEXT_DIM) + 0.05) / (luminance(tint) + 0.05);
-                    assert!(contrast > 4.0, "{r} {g} {b} -> {tint:?}: {contrast}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_vivid_detail_colours_a_grey_cover() {
-        let mut cover = ColorImage::filled([100, 100], Color32::from_gray(90));
-        for y in 10..30 {
-            for x in 0..100 {
-                cover[(x, y)] = Color32::from_rgb(220, 20, 30);
-            }
-        }
-        let tint = tint(&cover);
-        assert!(
-            tint.r() > 2 * tint.g() && tint.r() > 2 * tint.b(),
-            "{tint:?}"
-        );
-        assert_eq!(
-            super::tint(&ColorImage::filled([100, 100], Color32::from_gray(90))),
-            BG_ELEV
-        );
-    }
 }

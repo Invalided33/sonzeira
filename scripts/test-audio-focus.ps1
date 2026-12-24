@@ -22,7 +22,7 @@ $appPid = (Invoke-EmulatorAdb shell pidof com.esound.rs)
 if (!$appPid) { throw "Start Sonzeira and play a track first." }
 
 function Get-PlaybackLog {
-    (Invoke-EmulatorAdb logcat -d --pid=$appPid -v epoch) -match 'audio focus playing=|Oboe output \d+ started'
+    (Invoke-EmulatorAdb logcat -d --pid=$appPid -v epoch) -match 'audio focus playing=|audio output \d+ started'
 }
 
 function Wait-PlaybackEvent([string]$Pattern, [string]$Previous) {
@@ -47,7 +47,7 @@ foreach ($scenario in @("decline", "answer", "verify progress")) {
     $baseline = @(Get-PlaybackLog)
     $lastPause = $baseline -match 'playing=false' | Select-Object -Last 1
     $lastResume = $baseline -match 'playing=true' | Select-Object -Last 1
-    $lastOutput = $baseline -match 'Oboe output' | Select-Object -Last 1
+    $lastOutput = $baseline -match 'audio output' | Select-Object -Last 1
     Invoke-EmulatorAdb emu gsm call $number | Out-Null
     try {
         $paused = Wait-PlaybackEvent 'playing=false' $lastPause
@@ -59,7 +59,7 @@ foreach ($scenario in @("decline", "answer", "verify progress")) {
         Invoke-EmulatorAdb emu gsm cancel $number | Out-Null
     }
     $resumed = Wait-PlaybackEvent 'playing=true' $lastResume
-    Wait-PlaybackEvent 'Oboe output' $lastOutput | Out-Null
+    Wait-PlaybackEvent 'audio output' $lastOutput | Out-Null
     $before = [long]([regex]::Match($paused, 'frame=(\d+)').Groups[1].Value)
     $after = [long]([regex]::Match($resumed, 'frame=(\d+)').Groups[1].Value)
     if ($before -ne $after) { throw "Position changed during interruption ($before to $after)." }

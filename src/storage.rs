@@ -236,8 +236,7 @@ fn is_legacy_preview(path: &Path, dir: &Path, track: &SavedTrack) -> bool {
     if !path.metadata().is_ok_and(|m| m.len() <= 1024 * 1024) {
         return false;
     }
-    crate::opus_source::file_duration(path)
-        .is_some_and(|d| (29.0..=31.0).contains(&d.as_secs_f32()))
+    crate::audio::file_duration(path).is_some_and(|d| (29.0..=31.0).contains(&d.as_secs_f32()))
 }
 
 /// Resolves app directories and loads/saves the [`Library`].

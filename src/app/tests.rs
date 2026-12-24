@@ -41,6 +41,8 @@ struct Device {
     time: f64,
     /// Name and place of everything on the screen.
     widgets: Vec<(String, Rect)>,
+    /// Each text and icon, where it is painted.
+    texts: Vec<(String, Rect)>,
 }
 
 impl Device {
@@ -70,6 +72,7 @@ impl Device {
             size,
             time: 0.0,
             widgets: Vec::new(),
+            texts: Vec::new(),
         };
         device.settle();
         device
@@ -91,6 +94,13 @@ impl Device {
         };
         let mut output = self.ctx.run_ui(input, |ui| self.app.draw(ui));
         output.textures_delta.clear();
+        let texts = output.shapes.iter().filter_map(|painted| {
+            let egui::Shape::Text(text) = &painted.shape else {
+                return None;
+            };
+            Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+        });
+        self.texts = texts.collect();
         let tree = output.platform_output.accesskit_update.unwrap();
         self.widgets = tree
             .nodes
@@ -164,6 +174,20 @@ impl Device {
         self.settle();
     }
 
+    /// Turn the wheel over the middle of the screen.
+    fn scroll(&mut self, distance: f32) {
+        let middle = (self.size / 2.0).to_pos2();
+        self.frame(vec![Event::PointerMoved(middle)]);
+        self.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, distance),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Default::default(),
+        }]);
+        self.settle();
+    }
+
     fn press(&mut self, key: egui::Key) {
         self.frame(vec![Event::Key {
             key,
@@ -172,6 +196,11 @@ impl Device {
             repeat: false,
             modifiers: Default::default(),
         }]);
+        self.settle();
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.frame(vec![Event::Text(text.into())]);
         self.settle();
     }
 
@@ -420,14 +449,136 @@ fn the_keyboard_does_not_cover_the_name_of_a_new_playlist() {
     }
     device.app.add_target = Some(track(7));
     device.settle();
-    let create = device.find("Criar").unwrap();
-    assert!(create.bottom() < 0.4 * device.size.y, "{create:?}");
-    device.drag(create.center() - vec2(150.0, 0.0), Vec2::ZERO);
-    device.frame(vec![Event::Text("Festa".into())]);
+    let field = device.find("Nova playlist").unwrap();
+    assert!(field.bottom() < 0.4 * device.size.y, "{field:?}");
+    device.tap("Nova playlist");
+    device.type_text("Festa");
     device.press(egui::Key::Enter);
     let list = device.app.lib.playlists.last().unwrap();
     assert_eq!((list.name.as_str(), list.tracks[0].id), ("Festa", 7));
     assert!(device.app.add_target.is_none());
+}
+
+#[test]
+fn a_favorite_or_a_download_can_be_searched() {
+    let mut device = Device::phone();
+    device.app.lib.favorites = (1..=40).map(track).collect();
+    device.app.lib.downloads = vec![track(7), track(8)];
+    device.tap("Biblioteca");
+    // Far down the list, the field is still there.
+    device.scroll(-400.0);
+    assert!(device.find("Música 1").is_none());
+    device.tap("Buscar nas favoritas");
+    device.type_text("musica 3");
+    assert!(device.find("Música 3").is_some() && device.find("Música 30").is_some());
+    assert!(device.find("Música 4").is_none());
+    device.type_text("9 artista");
+    device.tap("Música 39");
+    assert_eq!(device.playing(), 39);
+    // The other favorites follow, and not only those found.
+    assert_eq!(device.app.engine.queue().next().unwrap().id, 40);
+
+    // Every tab starts with its whole list.
+    device.tap("Downloads");
+    assert!(device.find("Música 7").is_some() && device.find("Música 8").is_some());
+    device.tap("Buscar nos downloads");
+    device.type_text("x");
+    assert!(device.find("Nenhuma música encontrada").is_some());
+    device.tap("Limpar");
+    assert!(device.ctx.text_edit_focused());
+    device.type_text("8");
+    assert!(device.find("Música 7").is_none());
+    // Back leaves the field, then the search and only then the page.
+    device.press(egui::Key::BrowserBack);
+    assert!(!device.ctx.text_edit_focused() && device.find("Música 7").is_none());
+    device.press(egui::Key::BrowserBack);
+    assert!(device.find("Música 7").is_some());
+    device.press(egui::Key::BrowserBack);
+    assert_eq!(device.app.screen, Screen::Home);
+}
+
+#[test]
+fn closing_the_keyboard_ends_the_typing() {
+    let mut device = Device::phone();
+    device.app.lib.favorites = vec![track(1)];
+    for (page, field) in [
+        ("Buscar", "Música, artista ou álbum"),
+        ("Biblioteca", "Buscar nas favoritas"),
+        ("Playlists", "Nova playlist"),
+    ] {
+        device.tap(page);
+        device.tap(field);
+        let wait = |device: &mut Device, seconds| {
+            device.time += seconds;
+            device.settle();
+            device.ctx.text_edit_focused()
+        };
+        assert!(wait(&mut device, 1.0), "the keyboard takes a while to open");
+        device.app.fake_keyboard = true;
+        assert!(wait(&mut device, 1.0));
+        device.app.fake_keyboard = false;
+        assert!(wait(&mut device, 0.05), "it may come back at once");
+        device.app.fake_keyboard = true;
+        assert!(wait(&mut device, 1.0));
+        device.app.fake_keyboard = false;
+        wait(&mut device, 0.05);
+        assert!(!wait(&mut device, 0.15), "{field}");
+    }
+}
+
+#[test]
+fn the_fields_fit_on_every_screen() {
+    for (width, height) in [
+        (320.0, 568.0),
+        (360.0, 640.0),
+        (384.0, 832.0),
+        (568.0, 320.0),
+        (760.0, 520.0),
+        (832.0, 384.0),
+        (1040.0, 720.0),
+        (1920.0, 1080.0),
+    ] {
+        let mut device = Device::new(vec2(width, height));
+        let screen = Rect::from_min_size(Pos2::ZERO, device.size);
+        device.app.lib.favorites = vec![track(1)];
+        let tabs = ["Favoritas", "Playlists", "Downloads", "Túnel do YouTube"];
+        for (page, field, names) in [
+            ("Buscar", "Música, artista ou álbum", vec!["Limpar"]),
+            ("Biblioteca", "Buscar nas favoritas", vec!["Limpar"]),
+            ("Playlists", "Nova playlist", vec!["Limpar", "Criar"]),
+        ] {
+            device.tap(page);
+            let icon = match field {
+                "Nova playlist" => icons::LIST_PLUS,
+                _ => icons::MAGNIFYING_GLASS,
+            };
+            let inside = device.find(field).unwrap();
+            let painted = |text: &str| {
+                let mut texts = device.texts.iter().filter(|(t, _)| t == text);
+                let found = texts.find(|(_, rect)| inside.contains(rect.center()));
+                found.unwrap_or_else(|| panic!("no {text:?}")).1
+            };
+            let gap = painted(field).left() - painted(icon).right();
+            assert!((4.0..16.0).contains(&gap), "{gap} after the icon");
+            device.tap(field);
+            device.type_text("Um nome que não cabe inteiro em nenhum destes campos");
+            let tabs = tabs.iter().filter(|_| page != "Buscar");
+            let names = tabs.chain(&names).chain([&field]);
+            let controls: Vec<_> = names
+                .map(|&name| (name, device.find(name).unwrap()))
+                .collect();
+            for (i, (name, rect)) in controls.iter().enumerate() {
+                let place = format!("{name:?} at {rect:?} on {width}x{height}");
+                assert!(screen.contains_rect(*rect), "{place}");
+                for (other, rect2) in &controls[..i] {
+                    let common = rect.intersect(*rect2);
+                    assert!(!common.is_positive(), "{place} covers {other:?}");
+                }
+            }
+            let line = controls.last().unwrap().1;
+            assert!(line.width() > 110.0, "{line:?} on {width}x{height}");
+        }
+    }
 }
 
 #[test]

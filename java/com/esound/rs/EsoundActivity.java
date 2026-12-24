@@ -15,6 +15,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.view.View;
+import android.view.WindowInsets;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -164,6 +166,36 @@ public class EsoundActivity extends NativeActivity {
         }
     }
 
+    private static native void onKeyboardChanged(boolean open);
+
+    /**
+     * The keyboard keeps the press of the back button that closes it. Its place
+     * at the bottom of the window is all that tells the app.
+     */
+    private void watchKeyboard() {
+        getWindow().getDecorView().setOnApplyWindowInsetsListener(
+                new View.OnApplyWindowInsetsListener() {
+                    private boolean open;
+
+                    @Override
+                    public WindowInsets onApplyWindowInsets(View view, WindowInsets insets) {
+                        if (open != hasKeyboard(insets)) {
+                            open = !open;
+                            onKeyboardChanged(open);
+                        }
+                        return view.onApplyWindowInsets(insets);
+                    }
+                });
+    }
+
+    private static boolean hasKeyboard(WindowInsets insets) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return insets.isVisible(WindowInsets.Type.ime());
+        }
+        // Only one of these counts the keyboard, and both count the buttons.
+        return insets.getSystemWindowInsetBottom() > insets.getStableInsetBottom();
+    }
+
     static {
         // Load the Rust shared library in the Activity's class loader
         // so JNI exports from `libesound_rs.so` resolve correctly when
@@ -175,6 +207,7 @@ public class EsoundActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         Log.i(TAG, "onCreate");
         super.onCreate(savedInstanceState);
+        watchKeyboard();
     }
 
     @Override

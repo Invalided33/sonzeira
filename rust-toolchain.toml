@@ -1,0 +1,7 @@
+# std::simd, used in src/simd.rs, only exists in nightly:
+# https://github.com/rust-lang/rust/issues/86656
+# One fixed version, so that every build is the same.
+[toolchain]
+channel = "nightly-2026-12-15"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

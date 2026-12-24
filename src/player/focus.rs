@@ -27,6 +27,7 @@ impl Focus {
         };
     }
 
+    #[cfg(any(target_os = "android", test))]
     pub fn change(&mut self, id: i64, change: i32) {
         if id != self.id || self.state == State::Released {
             return;

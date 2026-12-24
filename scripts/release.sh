@@ -19,7 +19,7 @@ if [[ "${1:-}" != --build && -n "$(git status --porcelain)" ]]; then
 fi
 
 rm -rf dist && mkdir dist
-ESOUND_SIMD=1 bash scripts/build-android.sh
+bash scripts/build-android.sh
 cp target/release/apk/esound-rs.apk dist/Sonzeira.apk
 if [[ "${OS:-}" == Windows_NT ]]; then
     source scripts/remap-paths.sh

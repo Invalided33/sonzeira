@@ -7,14 +7,14 @@ conta e sem anúncios. Favoritas, playlists e downloads ficam só no aparelho.
 **[Baixar a última versão](https://github.com/Invalided33/sonzeira/releases/latest)**
 
 <p align="center">
-  <a href="docs/demo.mp4"><img src="docs/demo.webp" width="300" alt="Do início à busca, ao player, à letra e à fila"></a>
+  <a href="docs/demo.mp4"><img src="docs/demo.webp" width="300" alt="Da busca ao player, à letra, à fila e à busca nas favoritas"></a>
 </p>
 
 <p align="center"><sub>Gravado no app, sem cortes. Toque para abrir em mp4.</sub></p>
 
-| Início | Busca | Player | Letra | A seguir |
-|---|---|---|---|---|
-| ![Início](docs/inicio.webp) | ![Busca](docs/busca.webp) | ![Player](docs/player.webp) | ![Letra](docs/letra.webp) | ![A seguir](docs/fila.webp) |
+| Início | Busca | Biblioteca | Player | Letra | A seguir |
+|---|---|---|---|---|---|
+| ![Início](docs/inicio.webp) | ![Busca](docs/busca.webp) | ![Biblioteca](docs/biblioteca.webp) | ![Player](docs/player.webp) | ![Letra](docs/letra.webp) | ![A seguir](docs/fila.webp) |
 
 ![A versão para computador](docs/desktop.webp)
 
@@ -28,6 +28,7 @@ conta e sem anúncios. Favoritas, playlists e downloads ficam só no aparelho.
 - Acompanha a letra. Tocar num verso leva a música até ele.
 - Mostra as próximas músicas, para escolher, adiantar ou remover.
 - Guarda favoritas e playlists, e baixa músicas com a letra para ouvir sem internet.
+- Encontra uma música nas favoritas e nos downloads, sem ligar para acentos.
 - Toca com a tela apagada, com controles na notificação e na tela de bloqueio.
 - Atualiza a si mesmo.
 
@@ -87,6 +88,29 @@ As letras vêm do [LRCLIB](https://lrclib.net/docs), que recebe título, artista
 álbum e duração da música. Os tempos só são usados quando a duração bate, com até
 três segundos de diferença.
 
+### Desempenho
+
+Tocar música deve gastar pouca bateria. Três coisas cuidam disso:
+
+- **Pacotes inteiros.** O decodificador enche uma fila de um segundo e dorme até
+  metade dela tocar. O som passa por ela em blocos, nunca amostra por amostra.
+- **SIMD.** O que precisa olhar cada amostra ou cada pixel usa
+  [`std::simd`](https://doc.rust-lang.org/std/simd): o volume, a junção dos dois
+  canais e a troca da taxa de amostragem ([`src/simd.rs`](src/simd.rs)), e a cor
+  principal das capas ([`src/cover.rs`](src/cover.rs)). O mesmo código vira NEON no
+  celular e SSE no computador.
+- **Tela parada.** A interface só é desenhada de novo quando algo nela muda.
+
+| Num Ryzen 7 5700X3D | Laço comum | `std::simd` |
+|---|---|---|
+| Volume, 20 ms de som | 715 ns | 187 ns |
+| Junção dos canais, 20 ms de som | 170 ns | 130 ns |
+| Filtro da taxa de amostragem, cada amostra | 82 ns | 22 ns |
+
+O que mais pesa é decodificar, e as bibliotecas que fazem isso já têm o próprio
+SIMD. Nesse computador, um segundo de música leva 2 ms em Opus e 0,5 ms em AAC.
+`cargo bench` repete as medições.
+
 ### Redes que o YouTube recusa
 
 Em alguns endereços, muitas vezes o Wi-Fi de casa, o YouTube responde
@@ -113,9 +137,13 @@ No Windows, o app troca o próprio arquivo e abre de novo. O código está em
 
 ## Compilar
 
+O projeto usa [`std::simd`](https://doc.rust-lang.org/std/simd), que só existe no
+Rust nightly. O `rust-toolchain.toml` fixa a versão, e o
+[rustup](https://rustup.rs) a instala sozinho na primeira vez.
+
 ### Computador
 
-Precisa de Rust, CMake e Ninja.
+Precisa de rustup, CMake e Ninja.
 
 ```bash
 cargo run --release
@@ -128,7 +156,6 @@ O script foi feito para o Git Bash no Windows. Usa o Android SDK em
 Python 3 e cargo-apk2.
 
 ```bash
-rustup target add aarch64-linux-android x86_64-linux-android
 cargo install cargo-apk2
 bash scripts/build-android.sh      # target/release/apk/esound-rs.apk
 ```
@@ -136,9 +163,6 @@ bash scripts/build-android.sh      # target/release/apk/esound-rs.apk
 Na primeira vez o script cria uma chave em `release.keystore` e a senha em
 `signing.env`. Os dois ficam fora do Git. Guarde uma cópia deles: o Android só
 atualiza um app com outro assinado pela mesma chave.
-
-`ESOUND_SIMD=1` usa instruções SIMD no controle de volume e pede o Rust nightly
-indicado no script.
 
 ### Publicar uma versão
 
@@ -154,7 +178,7 @@ troque também `repository` no `Cargo.toml`: é lá que o app procura atualizaç
 ```
 src/
   app.rs          telas, miniplayer, diálogos e estado
-  app/            player em tela cheia e testes da interface
+  app/            player em tela cheia, busca na biblioteca e testes da interface
   engine.rs       tarefas de rede e disco, e os eventos para a interface
   search.rs       o que a busca mostra
   youtube.rs      YouTube e YouTube Music: busca, tipos, rádio e áudio
@@ -164,9 +188,12 @@ src/
   source.rs       origem do áudio, caminhos de rede e transferência
   http3.rs        pedidos por HTTP/3
   tunnel.rs       WireGuard dentro do app
-  opus_source.rs  decodificação
-  player.rs       som no computador
-  player/         som no Android, foco de áudio e volume
+  audio.rs        decodificação
+  audio/          mudança da taxa de amostragem
+  player.rs       reprodução: fila do decodificador, posição, pausa e volume
+  player/         saída de som de cada sistema e foco de áudio
+  simd.rs         os cálculos feitos em cada amostra do som
+  cover.rs        capas: os pixels e a cor principal
   media_session/  notificação, tela de bloqueio e instalador do Android
   storage.rs      biblioteca em disco
   updater.rs      atualização
@@ -186,7 +213,8 @@ cargo run --example smoke -- "evidências"   # o que a busca lista
 cargo run --example radio -- J7p4bzqLvCw    # rádio de um vídeo
 cargo run --example youtube                 # do catálogo ao áudio decodificado
 cargo run --example youtube -- --network    # como o YouTube trata esta rede
-cargo bench                                 # buffer entre a rede e o decodificador
+cargo bench                                 # som, capas e o buffer da rede
+SONG=musica.webm cargo bench -- song        # decodificar um arquivo seu
 ```
 
 Com uma música tocando num emulador, estes medem se ela segue com a tela apagada e
