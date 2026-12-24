@@ -22,10 +22,9 @@ rm -rf dist && mkdir dist
 bash scripts/build-android.sh
 cp target/release/apk/esound-rs.apk dist/Sonzeira.apk
 if [[ "${OS:-}" == Windows_NT ]]; then
-    source scripts/remap-paths.sh
+    source scripts/toolchain.sh
     # RUSTFLAGS replaces the flags in .cargo/config.toml.
     RUSTFLAGS="-C target-feature=+crt-static $(remap_paths)" \
-    PATH="$PATH:${CMAKE_DIR:-/c/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin}" \
         cargo build --release --bin esound-rs
     cp target/release/esound-rs.exe dist/Sonzeira-windows-x64.exe
 fi

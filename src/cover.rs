@@ -1,4 +1,4 @@
-//! Turns downloaded artwork into pixels and finds its main colour.
+//! Chooses the size of artwork, turns it into pixels and finds its main colour.
 
 use crate::theme;
 use egui::{Color32, ColorImage, Rgba};
@@ -7,6 +7,33 @@ use std::sync::LazyLock;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
+
+/// A link to the same artwork that looks sharp on this many pixels, where the
+/// one at hand does not. The catalog and YouTube Music both name the size in
+/// their links. Videos only have one that is larger, and a few lack it.
+pub fn sharper(url: &str, pixels: f32) -> Option<String> {
+    // Links from lists have about the first size. The catalog has all of these
+    // ready, and takes up to a second to draw any other.
+    const SIZES: [u32; 4] = [250, 500, 1000, 1200];
+    // Enlarged this little, a picture still looks sharp.
+    let enough = |size: &u32| *size as f32 * 1.15 >= pixels;
+    let size = SIZES.into_iter().find(enough).unwrap_or(1200);
+    if size == SIZES[0] {
+        return None;
+    }
+    if let Some(rest) = url.strip_prefix("https://i.ytimg.com/vi/") {
+        let (video, _) = rest.split_once('/')?;
+        return Some(format!("https://i.ytimg.com/vi/{video}/maxresdefault.jpg"));
+    }
+    if let Some((base, _)) = url.rsplit_once("=w") {
+        return Some(format!("{base}=w{size}-h{size}-l90-rj"));
+    }
+    let (base, file) = url.rsplit_once('/')?;
+    let (old, format) = file.split_once('-')?;
+    let (width, height) = old.split_once('x')?;
+    let is_size = width == height && width.parse::<u32>().is_ok();
+    is_size.then(|| format!("{base}/{size}x{size}-{format}"))
+}
 
 /// Artwork, decoded off the UI thread.
 pub struct Cover {
@@ -108,6 +135,41 @@ pub fn tint(cover: &ColorImage) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artwork_is_as_large_as_the_screen_needs() {
+        let deezer = |size| {
+            format!("https://cdn-images.dzcdn.net/images/cover/ab12/{size}-000000-80-0-0.jpg")
+        };
+        let list = deezer("250x250");
+        // A row, an album of the home page and its own page on a dense
+        // phone, the player and a very large window.
+        for (pixels, size) in [
+            (129.0, None),
+            (280.0, None),
+            (405.0, Some("500x500")),
+            (495.0, Some("500x500")),
+            (967.0, Some("1000x1000")),
+            (3000.0, Some("1200x1200")),
+        ] {
+            assert_eq!(sharper(&list, pixels), size.map(deezer), "{pixels}");
+        }
+        assert_eq!(
+            sharper(
+                "https://yt3.googleusercontent.com/R_c=jQ-w=w302-h302-l90-rj",
+                900.0
+            ),
+            Some("https://yt3.googleusercontent.com/R_c=jQ-w=w1000-h1000-l90-rj".into())
+        );
+        assert_eq!(
+            sharper(
+                "https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg?sqp=-oa&rs=AM",
+                900.0
+            ),
+            Some("https://i.ytimg.com/vi/fHI8X4OXluQ/maxresdefault.jpg".into())
+        );
+        assert_eq!(sharper("https://api.deezer.com/album/1/image", 900.0), None);
+    }
 
     /// A picture with every hue in it, and some noise.
     fn picture(size: usize) -> ColorImage {

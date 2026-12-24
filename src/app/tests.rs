@@ -3,6 +3,7 @@
 
 use super::now_playing::LyricsState;
 use super::*;
+use crate::cover::Cover;
 use crate::lyrics::Lyrics;
 use egui::{Event, Pos2, vec2};
 
@@ -579,6 +580,103 @@ fn the_fields_fit_on_every_screen() {
             assert!(line.width() > 110.0, "{line:?} on {width}x{height}");
         }
     }
+}
+
+/// Artwork of this size, which no network has to deliver.
+fn artwork(name: &str, size: u32) -> String {
+    format!("http://127.0.0.1:9/{name}/{size}x{size}-000000-80-0-0.jpg")
+}
+
+fn picture(size: u32) -> Option<Cover> {
+    let image = egui::ColorImage::filled([size as usize; 2], Color32::RED);
+    Some(Cover {
+        image,
+        bytes: Default::default(),
+        tint: Color32::RED,
+    })
+}
+
+#[test]
+fn a_large_cover_gets_sharp_as_soon_as_it_can() {
+    let device = &mut Device::phone();
+    let ctx = device.ctx.clone();
+    let shown = |device: &mut Device, link: &str, pixels| {
+        let texture = device.app.sharp_cover(Some(link), pixels);
+        texture.map(|texture| texture.size()[0])
+    };
+    let [small, sharp] = [250, 500].map(|size| artwork("a", size));
+    // Alone, a large cover only asks for the size that it needs.
+    assert_eq!(shown(device, &small, 480.0), None);
+    assert!(device.app.covers.contains_key(&sharp) && !device.app.covers.contains_key(&small));
+    // The one of a list stands in until then, and goes on being the right one there.
+    assert_eq!(shown(device, &small, 120.0), None);
+    device.app.install_cover(&ctx, small.clone(), picture(250));
+    assert_eq!(shown(device, &small, 480.0), Some(250));
+    device.app.install_cover(&ctx, sharp, picture(500));
+    assert_eq!(shown(device, &small, 480.0), Some(500));
+    assert_eq!(shown(device, &small, 120.0), Some(250));
+
+    // Some have no larger one.
+    let small = artwork("b", 250);
+    assert_eq!(shown(device, &small, 480.0), None);
+    device.app.install_cover(&ctx, artwork("b", 500), None);
+    assert_eq!(shown(device, &small, 480.0), None);
+    device.app.install_cover(&ctx, small.clone(), picture(250));
+    assert_eq!(shown(device, &small, 480.0), Some(250));
+}
+
+#[test]
+fn covers_out_of_sight_make_room_for_others() {
+    let device = &mut Device::phone();
+    let ctx = device.ctx.clone();
+    let many = COVER_MEMORY / (4 * 1000 * 1000) + 3;
+    let links: Vec<_> = (0..many).map(|i| artwork(&i.to_string(), 1000)).collect();
+    let here = |device: &mut Device| {
+        let ready = links.iter().filter(|link| {
+            let cover = device.app.covers.get(*link);
+            cover.is_some_and(|(state, _)| matches!(state, CoverState::Ready(..)))
+        });
+        ready.cloned().collect::<Vec<_>>()
+    };
+    for link in &links {
+        // The first one stays on the screen all the time.
+        device.app.load_cover(Some(&links[0]));
+        device.app.load_cover(Some(link));
+        device.app.install_cover(&ctx, link.clone(), picture(1000));
+        device.frame(Vec::new());
+    }
+    let last = &links[4..];
+    assert_eq!(here(device), [&links[..1], last].concat());
+
+    // However many the screen has, all of them stay.
+    for link in &links {
+        device.app.load_cover(Some(link));
+    }
+    for link in &links[1..4] {
+        device.app.install_cover(&ctx, link.clone(), picture(1000));
+    }
+    assert_eq!(here(device), links);
+}
+
+#[test]
+fn the_volume_is_the_same_the_next_time() {
+    let folder = std::env::temp_dir().join(format!("esound-volume-{}", std::process::id()));
+    let mut device = Device::new(vec2(1040.0, 720.0));
+    device.app.store = Store::at(&folder);
+    device.app.player = Some(Player::silent());
+    device.settle();
+    let slider = device.find("Volume").unwrap();
+    let saved = || Store::at(&folder).load().volume;
+    assert_eq!(saved(), None);
+    device.drag(slider.center(), vec2(-0.25 * slider.width(), 0.0));
+    let volume = saved().unwrap();
+    assert!((0.1..0.4).contains(&volume), "{volume}");
+
+    let engine = Engine::new(device.ctx.clone()).unwrap();
+    let player = Some(Player::silent());
+    let next = EsoundApp::with(&device.ctx, engine, Store::at(&folder), player);
+    assert_eq!(next.player.unwrap().volume, volume);
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]

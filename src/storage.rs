@@ -108,6 +108,9 @@ pub struct Library {
     /// Present while the user wants the tunnel. Holds its private key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<Profile>,
+    /// From 0 to 1, once the user has moved the slider of the desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f32>,
     /// Next playlist id to hand out.
     #[serde(default)]
     next_playlist_id: u64,

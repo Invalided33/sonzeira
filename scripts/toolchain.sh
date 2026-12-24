@@ -1,5 +1,17 @@
-# Sourced by the build scripts. Panic messages name source files, and these
-# flags keep the folders of this computer out of the published ones.
+# Sourced by the build scripts. Finds the tools on this computer, and keeps the
+# names of its folders out of what they build.
+
+# The last of several versions, or nothing.
+newest() {
+    ls -d "$@" 2> /dev/null | sort -V | tail -n 1 || true
+}
+
+# Visual Studio brings CMake along, but does not put it on the PATH.
+if ! command -v cmake > /dev/null; then
+    PATH="${CMAKE_DIR:-$(newest "/c/Program Files"*"/Microsoft Visual Studio/"*/*/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin)}:$PATH"
+fi
+
+# Panic messages name source files.
 remap_paths() {
     local pair folder
     for pair in "${CARGO_HOME:-$HOME/.cargo}=cargo" "${RUSTUP_HOME:-$HOME/.rustup}=rustup" "$PWD=sonzeira"; do

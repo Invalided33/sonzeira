@@ -179,30 +179,19 @@ impl From<DzTrack> for SavedTrack {
     }
 }
 
-impl SavedTrack {
-    /// `m:ss` duration label.
-    pub fn duration_label(&self) -> String {
-        let m = self.duration / 60;
-        let s = self.duration % 60;
+/// A playing time, as `m:ss` or `h:mm:ss`.
+pub fn clock(seconds: u32) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
         format!("{m}:{s:02}")
     }
+}
 
-    /// The same artwork at the size of a phone screen. The catalog and
-    /// YouTube Music both name the size in the link. Few videos lack it.
-    pub fn large_cover(&self) -> Option<String> {
-        let url = self.cover.as_deref()?;
-        if let Some(rest) = url.strip_prefix("https://i.ytimg.com/vi/") {
-            let (video, _) = rest.split_once('/')?;
-            return Some(format!("https://i.ytimg.com/vi/{video}/maxresdefault.jpg"));
-        }
-        if let Some((base, _)) = url.rsplit_once("=w") {
-            return Some(format!("{base}=w1000-h1000-l90-rj"));
-        }
-        let (base, file) = url.rsplit_once('/')?;
-        let (size, format) = file.split_once('-')?;
-        let (width, height) = size.split_once('x')?;
-        let is_size = width == height && width.parse::<u32>().is_ok();
-        is_size.then(|| format!("{base}/1000x1000-{format}"))
+impl SavedTrack {
+    pub fn duration_label(&self) -> String {
+        clock(self.duration)
     }
 
     pub fn is_downloaded(&self) -> bool {
@@ -290,28 +279,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn artwork_links_can_ask_for_a_larger_size() {
-        let large = |cover: &str| {
-            SavedTrack {
-                cover: Some(cover.into()),
-                ..DzTrack::default().into()
-            }
-            .large_cover()
-        };
-        assert_eq!(
-            large("https://cdn-images.dzcdn.net/images/cover/ab12/250x250-000000-80-0-0.jpg"),
-            Some(
-                "https://cdn-images.dzcdn.net/images/cover/ab12/1000x1000-000000-80-0-0.jpg".into()
-            )
-        );
-        assert_eq!(
-            large("https://yt3.googleusercontent.com/R_c=jQ-w=w302-h302-l90-rj"),
-            Some("https://yt3.googleusercontent.com/R_c=jQ-w=w1000-h1000-l90-rj".into())
-        );
-        assert_eq!(
-            large("https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg?sqp=-oa&rs=AM"),
-            Some("https://i.ytimg.com/vi/fHI8X4OXluQ/maxresdefault.jpg".into())
-        );
-        assert_eq!(large("https://api.deezer.com/album/1/image"), None);
+    fn long_recordings_count_their_hours() {
+        for (seconds, label) in [
+            (0, "0:00"),
+            (75, "1:15"),
+            (3599, "59:59"),
+            (3600, "1:00:00"),
+            (36_061, "10:01:01"),
+        ] {
+            assert_eq!(clock(seconds), label);
+        }
     }
 }

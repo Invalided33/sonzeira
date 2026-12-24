@@ -177,9 +177,8 @@ impl EngineHandle {
         });
     }
 
-    /// Resolve the best source for a track and make its audio available:
-    /// local files are read off-thread and returned as bytes; remote URLs
-    /// are resolved only for full-length recordings.
+    /// Resolve the best source for a track and make its audio available.
+    /// Remote URLs are resolved only for full-length recordings.
     fn start_play(&self, track: SavedTrack, start: Duration) {
         let (yt, tx, ctx) = (self.yt.clone(), self.tx.clone(), self.ctx.clone());
         let remote_slot = self.player_remote.clone();
@@ -282,10 +281,7 @@ impl EngineHandle {
     ) -> anyhow::Result<GrowingBuffer> {
         let t0 = Instant::now();
         let stream = match source::resolve_best(&yt, track).await? {
-            Playable::File(path) => {
-                let bytes = tokio::fs::read(path).await.context("Open failed")?;
-                return Ok(GrowingBuffer::from_vec(bytes));
-            }
+            Playable::File(path) => return GrowingBuffer::open(&path).context("Open failed"),
             Playable::Stream(stream) => stream,
         };
         let resolve_ms = t0.elapsed().as_millis();
@@ -298,10 +294,10 @@ impl EngineHandle {
 
         let total = stream.content_length as usize;
         // The MP4 demuxer visits every fragment before the first sample.
-        let (buf, prebuffer) = if stream.mime.starts_with("audio/mp4") {
-            (GrowingBuffer::with_capacity(total), total)
+        let buf = if stream.mime.starts_with("audio/mp4") {
+            GrowingBuffer::with_capacity(total)
         } else {
-            (GrowingBuffer::for_playback(total), source::REFILL as usize)
+            GrowingBuffer::for_playback(total, stream.bitrate)
         };
         let fetch = {
             let (buf, title) = (buf.clone(), track.title.clone());
@@ -328,7 +324,7 @@ impl EngineHandle {
             .start_transfer(&buf, fetch);
         tokio::task::spawn_blocking({
             let buf = buf.clone();
-            move || buf.wait_until_ready(prebuffer)
+            move || buf.wait_until_ready()
         })
         .await
         .context("Prebuffer task died")?
@@ -676,7 +672,7 @@ impl Engine {
             };
             let temp = dest.with_extension("partial");
             let download: anyhow::Result<()> = async {
-                yt.download(stream, temp.clone()).await?;
+                yt.download(stream, &temp).await?;
                 tokio::fs::rename(&temp, &dest).await?;
                 Ok(())
             }
@@ -717,7 +713,7 @@ mod tests {
         // Single-threaded runtime lets the first case abort before the
         // transfer is polled. The second case has already handed off audio.
         for started in [false, true] {
-            let buffer = GrowingBuffer::for_playback(1024 * 1024);
+            let buffer = GrowingBuffer::for_playback(1024 * 1024, 128_000);
             let mut playback = PendingPlayback {
                 resolver: tokio::spawn(std::future::pending::<()>()).abort_handle(),
                 transfer: None,
@@ -736,7 +732,7 @@ mod tests {
             let waiter = tokio::task::spawn_blocking(move || {
                 let mut data = Vec::new();
                 reader.reader().read_to_end(&mut data).unwrap();
-                (data, reader.wait_until_ready(128 * 1024))
+                (data, reader.wait_until_ready())
             });
             playback.abort();
             let result = tokio::time::timeout(Duration::from_secs(3), waiter).await;

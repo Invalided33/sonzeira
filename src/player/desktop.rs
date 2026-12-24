@@ -4,7 +4,8 @@ use crate::audio::Frame;
 use anyhow::{Context, Result, bail, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, ErrorKind, FromSample, SampleFormat, SizedSample, Stream};
-use cpal::{StreamConfig, SupportedStreamConfig};
+use cpal::{StreamConfig, SupportedBufferSize, SupportedStreamConfig};
+use std::time::Duration;
 
 fn device() -> Result<Device> {
     let device = cpal::default_host().default_output_device();
@@ -38,21 +39,34 @@ pub fn rate(audio: u32) -> u32 {
     config.map_or(audio, |config| config.sample_rate())
 }
 
-/// Start to play what `render` returns. `lost` tells that the output is gone,
-/// or that the user has chosen another device.
+/// Some systems have a default that is too short to play without gaps, or wake
+/// the app up more often than necessary.
+fn buffer(config: &SupportedStreamConfig) -> BufferSize {
+    let frames = config.sample_rate() * 45 / 1000;
+    BufferSize::Fixed(match *config.buffer_size() {
+        // Windows takes any size, and only tells the one of its own here.
+        SupportedBufferSize::Range { min, max } if !cfg!(windows) => frames.max(min).min(max),
+        _ => frames,
+    })
+}
+
+/// Start to play what `render` returns. It also learns how much is still to be
+/// heard of what it returned before. `lost` tells that the output is gone, or
+/// that the user has chosen another device.
 pub fn open(
     rate: u32,
-    mut render: impl FnMut(&mut [Frame]) + Send + 'static,
+    mut render: impl FnMut(&mut [Frame], Duration) + Send + 'static,
     lost: impl Fn() + Send + 'static,
 ) -> Result<Stream> {
     let device = device()?;
-    let config = config(&device, rate)?;
-    ensure!(config.sample_rate() == rate, "no output at {rate} Hz");
-    let (format, config) = (config.sample_format(), config.config());
+    let supported = config(&device, rate)?;
+    ensure!(supported.sample_rate() == rate, "no output at {rate} Hz");
+    let (format, mut config) = (supported.sample_format(), supported.config());
+    config.buffer_size = buffer(&supported);
     let stream = match (format, config.channels) {
         // By far the most common one takes the frames as they are.
         (SampleFormat::F32, 2) => {
-            let render = move |out: &mut [f32]| render(out.as_chunks_mut().0);
+            let render = move |out: &mut [f32], held| render(out.as_chunks_mut().0, held);
             build(&device, config, render, lost)
         }
         (SampleFormat::F32, _) => build(&device, config, convert::<f32>(config, render), lost),
@@ -66,16 +80,16 @@ pub fn open(
 
 fn build<T: SizedSample>(
     device: &Device,
-    mut config: StreamConfig,
-    mut render: impl FnMut(&mut [T]) + Send + 'static,
+    config: StreamConfig,
+    mut render: impl FnMut(&mut [T], Duration) + Send + 'static,
     lost: impl Fn() + Send + 'static,
 ) -> Result<Stream> {
-    // Some systems have a default that is too short to play without gaps, or
-    // wake the app up more often than necessary. This is about 45 ms.
-    config.buffer_size = BufferSize::Fixed(2048);
     let stream = device.build_output_stream(
         config,
-        move |out, _| render(out),
+        move |out, info| {
+            let time = info.timestamp();
+            render(out, time.playback.duration_since(time.callback));
+        },
         move |e| {
             log::warn!("audio output: {e}");
             use ErrorKind::{DeviceNotAvailable, StreamInvalidated};
@@ -91,13 +105,13 @@ fn build<T: SizedSample>(
 /// Fit stereo to another number of channels or kind of sample.
 fn convert<T: SizedSample + FromSample<f32>>(
     config: StreamConfig,
-    mut render: impl FnMut(&mut [Frame]),
-) -> impl FnMut(&mut [T]) {
+    mut render: impl FnMut(&mut [Frame], Duration),
+) -> impl FnMut(&mut [T], Duration) {
     let channels = usize::from(config.channels);
     let mut frames = Vec::new();
-    move |out| {
+    move |out, held| {
         frames.resize(out.len() / channels, [0.0; 2]);
-        render(&mut frames);
+        render(&mut frames, held);
         for (out, &[left, right]) in out.chunks_exact_mut(channels).zip(&frames) {
             match out {
                 [mono] => *mono = T::from_sample((left + right) / 2.0),

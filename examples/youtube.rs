@@ -134,7 +134,7 @@ async fn check_stream(yt: &YouTubeSource, track: &SavedTrack) -> anyhow::Result<
         Duration::ZERO,
         Duration::from_secs(track.duration.into()) * 9 / 10,
     ] {
-        let mut audio = Audio::open_at(buffer.reader(), position)?;
+        let mut audio = Audio::open_at(buffer.reader(), position, |rate| rate)?;
         let mut decoded = 0;
         while decoded < audio.rate() as usize {
             let frames = audio.read().context("less than a second of audio")?;

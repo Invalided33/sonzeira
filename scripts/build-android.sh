@@ -7,7 +7,8 @@
 # having to remember cmake generator flags.
 #
 # Prereqs (install once):
-#   - Android SDK + NDK 27.3.13750724 under C:\Android\sdk
+#   - Android SDK (C:\Android\sdk or %ANDROID_HOME%) with an NDK, a platform
+#     and build-tools 35 or later
 #   - JDK 17 (any vendor) under %JAVA_HOME%
 #   - CMake  (ships with VS BuildTools or install standalone)
 #   - Ninja  (drop-in binary; cmake-rs defaults to MSBuild without it)
@@ -26,31 +27,52 @@
 
 set -euo pipefail
 
-# --- toolchain locations (edit if yours differ) -------------------------
+# --- toolchain locations -------------------------------------------------
+#
+# Set ANDROID_HOME if the SDK is somewhere else, ANDROID_NDK_ROOT for another
+# NDK than the newest one in there, and CMAKE_DIR or NINJA_DIR for those tools.
+
+cd "$(dirname "$0")/.."
+export PATH="${NINJA_DIR:-$HOME/bin}:$PATH"
+source scripts/toolchain.sh
+
+# Windows has paths and endings of its own.
+if command -v cygpath > /dev/null; then
+    unix() { cygpath -u "$1"; }
+    native() { cygpath -w "$1"; }
+    exe=.exe cmd=.cmd bat=.bat
+else
+    unix() { printf '%s' "$1"; }
+    native() { printf '%s' "$1"; }
+    exe= cmd= bat=
+fi
 
 export ANDROID_HOME="${ANDROID_HOME:-C:\\Android\\sdk}"
-export ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT:-C:\\Android\\sdk\\ndk\\27.3.13750724}"
-export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
-export JAVA_HOME="${JAVA_HOME:-C:\\Program Files\\Microsoft\\jdk-17.0.21.21-hotspot}"
-
-# NDK's prebuilt LLVM toolchain. The .cmd shims make Rust's cc crate
-# pick up the right --target per ABI.
-TOOLCHAIN="C:\\Android\\sdk\\ndk\\27.3.13750724\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin"
-NINJA_DIR="${NINJA_DIR:-$HOME/bin}"
-CMAKE_DIR="${CMAKE_DIR:-/c/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin}"
-
-export PATH="$NINJA_DIR:$CMAKE_DIR:/c/Android/sdk/ndk/27.3.13750724/toolchains/llvm/prebuilt/windows-x86_64/bin:$PATH"
+sdk="$(unix "$ANDROID_HOME")"
+ndk="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-$(newest "$sdk"/ndk/*)}}"
+[[ -n "$ndk" ]] || { echo "ERROR: no NDK in $sdk/ndk"; exit 1; }
+ndk="$(unix "$ndk")"
+export ANDROID_NDK_ROOT="$(native "$ndk")"
+export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
+if [[ -z "${JAVA_HOME:-}" ]]; then
+    export JAVA_HOME="$(native "$(newest "/c/Program Files/Microsoft/jdk-17"*)")"
+fi
 
 # --- cross-compile env (per-target CC / linker) --------------------------
 
-export CC_aarch64_linux_android="$TOOLCHAIN\\aarch64-linux-android26-clang.cmd"
-export CC_x86_64_linux_android="$TOOLCHAIN\\x86_64-linux-android26-clang.cmd"
-export CXX_aarch64_linux_android="$TOOLCHAIN\\aarch64-linux-android26-clang++.cmd"
-export CXX_x86_64_linux_android="$TOOLCHAIN\\x86_64-linux-android26-clang++.cmd"
-export AR_aarch64_linux_android="$TOOLCHAIN\\llvm-ar.exe"
-export AR_x86_64_linux_android="$TOOLCHAIN\\llvm-ar.exe"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN\\aarch64-linux-android26-clang.cmd"
-export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN\\x86_64-linux-android26-clang.cmd"
+# The oldest Android that the app runs on.
+api="$(sed -n 's/^min_sdk_version = //p' Cargo.toml)"
+# Named after the computer it runs on. The shims in there make Rust's cc crate
+# pick up the right --target per ABI.
+llvm="$(newest "$ndk"/toolchains/llvm/prebuilt/*)/bin"
+export PATH="$llvm:$PATH"
+for arch in aarch64 x86_64; do
+    clang="$llvm/$arch-linux-android$api-clang"
+    export "CC_${arch}_linux_android=$(native "$clang$cmd")"
+    export "CXX_${arch}_linux_android=$(native "$clang++$cmd")"
+    export "AR_${arch}_linux_android=$(native "$llvm/llvm-ar$exe")"
+    export "CARGO_TARGET_${arch^^}_LINUX_ANDROID_LINKER=$(native "$clang$cmd")"
+done
 
 # --- cmake-rs settings for libopus --------------------------------------
 
@@ -59,11 +81,11 @@ export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN\\x86_64-linux-androi
 export CMAKE_GENERATOR="Ninja"
 # Route every CMake project through the NDK toolchain file so the
 # right sysroot, -target, and -D flags land.
-export CMAKE_TOOLCHAIN_FILE="C:\\Android\\sdk\\ndk\\27.3.13750724\\build\\cmake\\android.toolchain.cmake"
+export CMAKE_TOOLCHAIN_FILE="$(native "$ndk/build/cmake/android.toolchain.cmake")"
 # cmake 4.x refuses `cmake_minimum_required(VERSION <3.5)`. libopus
 # still declares 2.6; allow it.
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
-export ANDROID_PLATFORM=26
+export ANDROID_PLATFORM="$api"
 
 # --- 16 KB page alignment ------------------------------------------
 #
@@ -82,25 +104,20 @@ export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 
 # --- build --------------------------------------------------------------
 
-cd "$(dirname "$0")/.."
 # Installs the toolchain of rust-toolchain.toml as well, if it is not there yet.
 rustup target add aarch64-linux-android x86_64-linux-android
-source scripts/remap-paths.sh
 export RUSTFLAGS="$RUSTFLAGS $(remap_paths)"
 
 if [[ ! -f signing.env ]]; then
     password="$(openssl rand -hex 16)"
-    "$(cygpath -u "$JAVA_HOME" 2>/dev/null || echo "$JAVA_HOME")/bin/keytool" -genkeypair \
+    "$(unix "$JAVA_HOME")/bin/keytool" -genkeypair \
         -keystore release.keystore -storepass "$password" -keypass "$password" \
         -alias app -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Sonzeira"
     printf 'CARGO_APK_RELEASE_KEYSTORE=release.keystore\nCARGO_APK_RELEASE_KEYSTORE_PASSWORD=%s\n' \
         "$password" > signing.env
 fi
 set -a; source signing.env; set +a
-CARGO_APK_RELEASE_KEYSTORE="$(realpath "$CARGO_APK_RELEASE_KEYSTORE")"
-if command -v cygpath > /dev/null; then
-    CARGO_APK_RELEASE_KEYSTORE="$(cygpath -m "$CARGO_APK_RELEASE_KEYSTORE")"
-fi
+CARGO_APK_RELEASE_KEYSTORE="$(native "$(realpath "$CARGO_APK_RELEASE_KEYSTORE")")"
 
 # Build the two ABIs individually so ANDROID_ABI (required by the NDK
 # toolchain file) gets the right value for each one. Doing both via a
@@ -165,7 +182,7 @@ PY
 # Step 2: zipalign with -P 16 so uncompressed .so offsets land on
 # 16 KB boundaries. This also handles the regular 4-byte entry
 # alignment zipalign has always done.
-ZIPALIGN="$(ls /c/Android/sdk/build-tools/*/zipalign.exe 2>/dev/null | sort -V | tail -n 1)"
+ZIPALIGN="$(newest "$sdk"/build-tools/*/zipalign$exe)"
 if [ -z "$ZIPALIGN" ]; then
     echo "ERROR: zipalign not found — install Android build-tools 35+"
     exit 1
@@ -180,7 +197,7 @@ rm -f "$APK_WORK"
 # Step 3: re-sign with the release keystore the build was signed
 # with originally. `apksigner` understands the zipalign-first
 # convention; `jarsigner` would mis-align the zip.
-APKSIGNER="$(ls /c/Android/sdk/build-tools/*/apksigner.bat 2>/dev/null | sort -V | tail -n 1)"
+APKSIGNER="$(newest "$sdk"/build-tools/*/apksigner$bat)"
 if [ -z "$APKSIGNER" ]; then
     echo "ERROR: apksigner not found — install Android build-tools 35+"
     exit 1

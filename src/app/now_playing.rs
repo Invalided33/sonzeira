@@ -51,8 +51,6 @@ pub(super) struct NowPlaying {
     followed: Option<(u64, usize)>,
     /// When the listener last scrolled the lyrics.
     browsed: Option<f64>,
-    /// One is enough, and each takes 4 MB.
-    pub large_cover: Option<(String, CoverState)>,
     /// Reading along should not end with the screen turning off by itself.
     screen_on: bool,
 }
@@ -69,7 +67,6 @@ impl Default for NowPlaying {
             lyrics: HashMap::new(),
             followed: None,
             browsed: None,
-            large_cover: None,
             screen_on: false,
         }
     }
@@ -453,28 +450,7 @@ impl EsoundApp {
             color: Color32::from_black_alpha(110),
         };
         ui.painter().add(shadow.as_shape(cover, 14));
-        self.paint_large_cover(&ui, &playback.track, cover);
-    }
-
-    /// The small cover stands in until the large one is here.
-    fn paint_large_cover(&mut self, ui: &egui::Ui, track: &SavedTrack, rect: Rect) {
-        let url = track
-            .large_cover()
-            .filter(|url| Some(url) != track.cover.as_ref());
-        if let Some(url) = url {
-            match &self.now_playing.large_cover {
-                Some((large, CoverState::Ready(texture, _))) if *large == url => {
-                    paint_square(ui, texture, rect, 14);
-                    return;
-                }
-                Some((large, _)) if *large == url => {}
-                _ => {
-                    self.engine.fetch_cover(url.clone());
-                    self.now_playing.large_cover = Some((url, CoverState::Loading));
-                }
-            }
-        }
-        self.paint_cover(ui, track.cover.as_deref(), rect, 14);
+        self.paint_cover(&ui, playback.track.cover.as_deref(), cover, 14);
     }
 
     /// The current line and the next one. The space is there for every song, so

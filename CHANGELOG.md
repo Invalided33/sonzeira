@@ -1,5 +1,16 @@
 # Novidades
 
+## Próxima versão
+
+- **Gravações longas tocam inteiras.** Acima de 100 MB, cerca de 1h40, elas não
+  abriam. As durações com mais de uma hora aparecem como `1:23:45`.
+- **Álbuns completos.** Os que têm mais de 25 faixas apareciam cortados.
+- **Capas nítidas** em qualquer tela. O app pede o tamanho que a tela precisa.
+- Avançar numa música soa limpo também em MP3 de taxa muito baixa.
+- A busca usa o idioma do aparelho, e o YouTube decide pelo país da conexão.
+- No computador, o app lembra o volume.
+- Depois de trocar de rede, o app esquece o que o YouTube recusou na anterior.
+
 ## 0.3.0
 
 - **Busca nas favoritas e nos downloads**, pelo nome da música, do artista ou do

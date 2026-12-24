@@ -17,11 +17,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use reqwest::{StatusCode, header};
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::net::{IpAddr, UdpSocket};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Notify, OnceCell};
 use tokio::time::timeout;
 
@@ -97,8 +100,25 @@ enum Route {
     Tunnel,
 }
 
-/// Networks are usually refused for days, but the phone also changes networks.
+/// Networks are usually refused for days, and asking again costs little.
 const DETOUR_MEMORY: Duration = Duration::from_secs(30 * 60);
+
+/// This device's own address towards the internet, over IPv4 and IPv6. It
+/// changes with the network.
+type Network = [Option<IpAddr>; 2];
+
+fn network() -> Network {
+    let ways = [
+        ("0.0.0.0:0", "8.8.8.8:53"),
+        ("[::]:0", "[2001:4860:4860::8888]:53"),
+    ];
+    ways.map(|(any, server)| {
+        let socket = UdpSocket::bind(any).ok()?;
+        // The system only chooses the way there. Nothing is sent.
+        socket.connect(server).ok()?;
+        Some(socket.local_addr().ok()?.ip())
+    })
+}
 
 /// An enabled tunnel. It connects when first needed.
 struct TunnelRoute {
@@ -148,6 +168,8 @@ pub struct YouTubeSource {
     detour: Mutex<Option<(Route, Instant)>>,
     /// Do not ask from this address again before then.
     rate_limit: Mutex<Option<Instant>>,
+    /// Where all of these come from.
+    network: Mutex<Network>,
 }
 
 impl YouTubeSource {
@@ -160,6 +182,7 @@ impl YouTubeSource {
             url_cache: Mutex::default(),
             detour: Mutex::default(),
             rate_limit: Mutex::default(),
+            network: Mutex::new(network()),
         })
     }
 
@@ -180,6 +203,21 @@ impl YouTubeSource {
                 open: OnceCell::new(),
             })
         });
+        self.url_cache.lock().unwrap().clear();
+    }
+
+    /// YouTube refuses, limits and signs links for an address. On another
+    /// network, nothing of it holds any longer.
+    fn follow_network(&self, network: Network) {
+        let mut last = self.network.lock().unwrap();
+        // Without a connection, it may still be the same one afterwards.
+        if network == *last || network == Network::default() {
+            return;
+        }
+        *last = network;
+        log::info!("on another network, YouTube has to be asked again");
+        *self.detour.lock().unwrap() = None;
+        *self.rate_limit.lock().unwrap() = None;
         self.url_cache.lock().unwrap().clear();
     }
 
@@ -216,6 +254,7 @@ impl YouTubeSource {
     /// Return only a full stream. A player restriction propagates to the caller.
     pub async fn resolve_stream(&self, track: &SavedTrack) -> Result<AudioStream> {
         let video_id = self.match_video(track).await?;
+        self.follow_network(network());
         // A signed URL cached before a long pause may have expired. Drop it
         // before matching a new play request, leaving service checks intact.
         {
@@ -304,6 +343,7 @@ impl YouTubeSource {
     /// Replace a stream that keeps failing. If the CDN refused it, either its
     /// signature expired or YouTube no longer trusts its session.
     async fn renew(&self, stream: AudioStream, refused: bool) -> Result<AudioStream> {
+        self.follow_network(network());
         if refused {
             self.yt.distrust(&stream);
             self.http3.distrust(&stream);
@@ -323,22 +363,10 @@ impl YouTubeSource {
         transfer(stream, out, |stale, refused| self.renew(stale, refused)).await
     }
 
-    /// Save the verified ranges directly. Avoid allocating and copying a
-    /// second contiguous copy of the whole track just to write it to disk.
-    pub(crate) async fn download(&self, stream: AudioStream, path: PathBuf) -> Result<()> {
-        let buffer = GrowingBuffer::with_capacity(stream.content_length as usize);
-        self.fetch(stream, &buffer).await?;
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            use std::io::Write;
-            let chunks = std::mem::take(&mut buffer.lock().chunks);
-            let mut file = std::fs::File::create(path)?;
-            for chunk in chunks.values() {
-                file.write_all(chunk)?;
-            }
-            file.flush()?;
-            Ok(())
-        })
-        .await?
+    /// Save a stream while it arrives. A long recording may not fit in memory.
+    pub(crate) async fn download(&self, stream: AudioStream, path: &Path) -> Result<()> {
+        let file = tokio::fs::File::create(path).await?;
+        save(stream, file, |stale, refused| self.renew(stale, refused)).await
     }
 }
 
@@ -347,13 +375,18 @@ impl YouTubeSource {
 // revisit earlier audio without copying each range into a second buffer.
 // -------------------------------------------------------------------------
 
-/// About half a minute of audio.
-const READ_AHEAD: u64 = 512 * 1024;
-/// Small enough to waste little data when the listener skips the song.
-const PLAY_RANGE: u64 = 256 * 1024;
-/// After running dry, collect about four seconds before going on, instead of
-/// stuttering at every packet that arrives.
-pub(crate) const REFILL: u64 = 64 * 1024;
+/// How far playback is ahead of the listener.
+const READ_AHEAD: Duration = Duration::from_secs(30);
+/// How much to ask for at once. Little is wasted when the listener skips the
+/// song.
+const PLAY_RANGE: Duration = Duration::from_secs(15);
+/// After running dry, collect this much before going on, instead of stuttering
+/// at every packet that arrives.
+const REFILL: Duration = Duration::from_secs(4);
+/// How much of a stream to keep, which is about an hour. A recording can be
+/// longer: what is furthest from the listener makes room, and arrives again if
+/// they return to it.
+const MEMORY: u64 = 64 << 20;
 /// Reopening a demuxer visits the header before its real destination. Do not
 /// take that visit for the new playback position.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -361,8 +394,10 @@ const SETTLE: Duration = Duration::from_millis(150);
 struct BufferInner {
     /// By offset, never overlapping. A forward seek leaves a gap behind.
     chunks: BTreeMap<u64, Bytes>,
-    /// Total size of the chunks.
+    /// Total size of the chunks, or of the file.
     len: u64,
+    /// Local audio is read from there, and has no chunks.
+    file: Option<Arc<Mutex<File>>>,
     sealed: bool,
     /// If the fetcher hit a hard error before completing, it lands here
     /// and anyone waiting on `wait_until_ready` surfaces it. Readers that
@@ -374,9 +409,9 @@ struct BufferInner {
     /// stream is seekable even while it's still being downloaded.
     /// `None` for sources with no reliable size estimate.
     expected_size: Option<u64>,
-    /// Only live playback follows its reader. Explicit downloads and local
-    /// files can finish independently of a decoder.
-    paced: bool,
+    /// How many bytes a second of audio takes. Only live playback follows its
+    /// reader. Everything else can finish independently of a decoder.
+    pace: Option<u64>,
     /// The newest reader. Older ones belong to a position the listener left.
     reader: u64,
     position: u64,
@@ -386,6 +421,11 @@ struct BufferInner {
 }
 
 impl BufferInner {
+    /// The bytes that play for this long.
+    fn size(&self, time: Duration) -> u64 {
+        self.pace.unwrap_or_default() * time.as_secs()
+    }
+
     /// End of the bytes available without interruption from `position`.
     fn available_to(&self, position: u64) -> u64 {
         let current = self.chunks.range(..=position).next_back();
@@ -405,12 +445,27 @@ impl BufferInner {
     /// The first missing range that playback will need soon.
     fn next_gap(&self, total: u64) -> Option<Range<u64>> {
         let start = self.available_to(self.position);
-        if start >= total || start >= self.position + READ_AHEAD {
+        if start >= total || start >= self.position + self.size(READ_AHEAD) {
             return None;
         }
         let next = self.chunks.range(start..).next();
         let end = next.map_or(total, |(&next, _)| next);
-        Some(start..end.min(start + PLAY_RANGE))
+        Some(start..end.min(start + self.size(PLAY_RANGE)))
+    }
+
+    /// Forget what is furthest from the listener. The beginning stays, because
+    /// every jump looks up its destination there.
+    fn make_room(&mut self) {
+        while self.len > MEMORY {
+            let mut rest = self.chunks.range(self.size(PLAY_RANGE)..);
+            let ends = [rest.next(), rest.next_back()].into_iter().flatten();
+            let furthest = ends.max_by_key(|(start, _)| start.abs_diff(self.position));
+            let Some((&start, bytes)) = furthest else {
+                return;
+            };
+            self.len -= bytes.len() as u64;
+            self.chunks.remove(&start);
+        }
     }
 }
 
@@ -446,10 +501,11 @@ impl GrowingBuffer {
                 Mutex::new(BufferInner {
                     chunks: BTreeMap::new(),
                     len: 0,
+                    file: None,
                     sealed: false,
                     error: None,
                     expected_size: (cap > 0).then_some(cap as u64),
-                    paced: false,
+                    pace: None,
                     reader: 0,
                     position: 0,
                     waiting: true,
@@ -460,10 +516,24 @@ impl GrowingBuffer {
         }
     }
 
-    pub(crate) fn for_playback(cap: usize) -> Self {
+    /// For a stream that is played while it arrives.
+    pub(crate) fn for_playback(cap: usize, bitrate: u64) -> Self {
         let buf = Self::with_capacity(cap);
-        buf.lock().paced = true;
+        // Not less than this, in case that the stream does not tell.
+        buf.lock().pace = Some(bitrate.max(64_000) / 8);
         buf
+    }
+
+    /// Local audio, which is read while it plays.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let buf = Self::with_capacity(len as usize);
+        let mut g = buf.lock();
+        (g.len, g.sealed) = (len, true);
+        g.file = Some(Arc::new(Mutex::new(file)));
+        drop(g);
+        Ok(buf)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BufferInner> {
@@ -523,6 +593,9 @@ impl GrowingBuffer {
         let mut g = self.lock();
         g.len += bytes.len() as u64;
         g.chunks.insert(start, bytes);
+        if g.pace.is_some() {
+            g.make_room();
+        }
         drop(g);
         self.inner.1.notify_all();
     }
@@ -565,25 +638,25 @@ impl GrowingBuffer {
         let mut g = self.lock();
         g.reader += 1;
         g.waiting = false;
-        let id = g.reader;
+        let (id, file) = (g.reader, g.file.clone());
         drop(g);
         self.inner.1.notify_all();
         GrowingReader {
             inner: self.inner.clone(),
+            file,
             id,
             origin: 0,
             pos: 0,
         }
     }
 
-    /// Block the calling thread until the first `min_bytes` are available OR
-    /// the buffer gets sealed. Returns `Err` if the fetcher failed before
-    /// reaching the threshold.
-    pub fn wait_until_ready(&self, min_bytes: usize) -> Result<()> {
+    /// Block the calling thread until there is enough to start playing. A
+    /// buffer that does not follow its reader has to be complete. Returns
+    /// `Err` if the fetcher failed before.
+    pub fn wait_until_ready(&self) -> Result<()> {
         let mut g = self.lock();
-        let needed = g
-            .expected_size
-            .map_or(min_bytes as u64, |total| total.min(min_bytes as u64));
+        let total = g.expected_size.unwrap_or(u64::MAX);
+        let needed = g.pace.map_or(total, |_| total.min(g.size(REFILL)));
         loop {
             if let Some(err) = &g.error {
                 return Err(anyhow!("stream failed: {err}"));
@@ -595,9 +668,8 @@ impl GrowingBuffer {
         }
     }
 
-    /// Seed the buffer with a complete chunk and seal it immediately.
-    /// Used for sources that already have all the bytes (local files, in
-    /// particular), so they can share the same `GrowingReader` API.
+    /// Seed the buffer with a complete chunk and seal it immediately, for
+    /// sources that already have all the bytes.
     pub fn from_vec(data: Vec<u8>) -> Self {
         let buf = Self::with_capacity(data.len());
         buf.append_bytes(data.into());
@@ -612,6 +684,7 @@ impl GrowingBuffer {
 #[derive(Clone)]
 pub struct GrowingReader {
     inner: Arc<(Mutex<BufferInner>, Condvar)>,
+    file: Option<Arc<Mutex<File>>>,
     id: u64,
     origin: u64,
     pos: u64,
@@ -622,12 +695,31 @@ impl GrowingReader {
     pub(crate) fn start_here(&mut self) {
         self.origin = self.pos;
     }
+
+    /// The disk can take its time, so this does not hold the buffer's lock.
+    fn read_file(&self, file: &Mutex<File>, buf: &mut [u8]) -> io::Result<usize> {
+        let mut file = file.lock().unwrap();
+        file.seek(SeekFrom::Start(self.pos))?;
+        file.read(buf)
+    }
 }
 
 impl Read for GrowingReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
+        }
+        if let Some(file) = &self.file {
+            let read = self.read_file(file, buf);
+            match &read {
+                Ok(n) => self.pos += *n as u64,
+                // The decoder stops here, but this is not the end of the song.
+                Err(e) => GrowingBuffer {
+                    inner: self.inner.clone(),
+                }
+                .fail(format!("read the audio file: {e}")),
+            }
+            return read;
         }
         let (lock, cv) = &*self.inner;
         let mut g = lock.lock().unwrap();
@@ -661,7 +753,7 @@ impl Read for GrowingReader {
             g.position = self.pos;
             g.waiting = true;
             g.moved.notify_one();
-            needed = REFILL;
+            needed = g.size(REFILL);
             g = cv.wait(g).unwrap();
         }
     }
@@ -712,12 +804,9 @@ impl symphonia::core::io::MediaSource for GrowingReader {
 }
 
 // -------------------------------------------------------------------------
-// Fetcher. Moves a remote file into a `GrowingBuffer`.
+// Fetcher. Moves a remote file into a `GrowingBuffer` or to the disk.
 // -------------------------------------------------------------------------
 
-/// Hard upper bound so a mis-advertised length can't make us download
-/// forever. 100 MiB handily covers any single track.
-const MAX_AUDIO: u64 = 100 * 1024 * 1024;
 const DOWNLOAD_RANGE: u64 = 512 * 1024;
 /// Modest pool: enough to overlap network latency but not so wide
 /// that YouTube's CDN starts throttling (empirically around 24).
@@ -734,12 +823,70 @@ enum RangeError {
     Refused(StatusCode),
     /// The same request may work later.
     Interrupted(anyhow::Error),
+    /// The disk is full, or gone.
+    Unsaved(io::Error),
 }
 
 impl From<anyhow::Error> for RangeError {
     fn from(error: anyhow::Error) -> Self {
         Self::Interrupted(error)
     }
+}
+
+/// Where the bytes go that arrive.
+enum Target<'a> {
+    Buffer(&'a GrowingBuffer),
+    /// Several ranges take turns, each at its own place.
+    File(tokio::sync::Mutex<tokio::fs::File>),
+}
+
+impl Target<'_> {
+    async fn store(&self, start: u64, bytes: Bytes) -> io::Result<()> {
+        match self {
+            Self::Buffer(buffer) => buffer.insert(start, bytes),
+            Self::File(file) => {
+                let mut file = file.lock().await;
+                file.seek(SeekFrom::Start(start)).await?;
+                file.write_all(&bytes).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fill a buffer. One for playback decides what it needs next.
+async fn transfer<F: Future<Output = Result<AudioStream>>>(
+    stream: AudioStream,
+    buffer: &GrowingBuffer,
+    renew: impl Fn(AudioStream, bool) -> F,
+) -> Result<()> {
+    let transfer = Transfer::new(stream, renew);
+    let paced = buffer.lock().pace.is_some();
+    let result = if paced {
+        transfer.follow(buffer).await
+    } else {
+        transfer.fetch_all(&Target::Buffer(buffer)).await
+    };
+    // Even a refused stream must wake prebuffer/decoder waiters.
+    match &result {
+        Ok(()) => buffer.seal(),
+        Err(e) => buffer.fail(format!("{e:#}")),
+    }
+    result
+}
+
+async fn save<F: Future<Output = Result<AudioStream>>>(
+    stream: AudioStream,
+    file: tokio::fs::File,
+    renew: impl Fn(AudioStream, bool) -> F,
+) -> Result<()> {
+    let target = Target::File(file.into());
+    Transfer::new(stream, renew).fetch_all(&target).await?;
+    if let Target::File(file) = target {
+        // The last write may still be on its way.
+        file.into_inner().flush().await?;
+    }
+    Ok(())
 }
 
 /// One remote file, possibly over several signed URLs.
@@ -749,53 +896,45 @@ struct Transfer<R> {
     renew: R,
 }
 
-async fn transfer<F: Future<Output = Result<AudioStream>>>(
-    stream: AudioStream,
-    out: &GrowingBuffer,
-    renew: impl Fn(AudioStream, bool) -> F,
-) -> Result<()> {
-    let total = stream.content_length;
-    let paced = out.lock().paced;
-    let transfer = Transfer {
-        stream: Mutex::new(stream),
-        renewal: tokio::sync::Mutex::new(()),
-        renew,
-    };
-    let result = async {
-        anyhow::ensure!(total <= MAX_AUDIO, "content_length exceeds cap");
-        if paced {
-            while let Some(gap) = out.next_gap().await {
-                tokio::select! {
-                    result = transfer.fill(gap.clone(), out) => result?,
-                    // A seek went elsewhere. Keep what arrived and follow it.
-                    () = out.needs_other_than(&gap) => {}
-                }
-            }
-            return Ok(());
-        }
-        use futures::stream::{StreamExt, TryStreamExt};
-        futures::stream::iter((0..total).step_by(DOWNLOAD_RANGE as usize))
-            .map(|start| transfer.fill(start..total.min(start + DOWNLOAD_RANGE), out))
-            .buffer_unordered(PARALLEL)
-            .try_collect::<()>()
-            .await
-    }
-    .await;
-    // Even a refused stream must wake prebuffer/decoder waiters.
-    match &result {
-        Ok(()) => out.seal(),
-        Err(e) => out.fail(format!("{e:#}")),
-    }
-    result
-}
-
 impl<R, F> Transfer<R>
 where
     R: Fn(AudioStream, bool) -> F,
     F: Future<Output = Result<AudioStream>>,
 {
+    fn new(stream: AudioStream, renew: R) -> Self {
+        Self {
+            stream: Mutex::new(stream),
+            renewal: tokio::sync::Mutex::new(()),
+            renew,
+        }
+    }
+
+    /// Fetch what the listener needs next, until nothing is missing.
+    async fn follow(&self, buffer: &GrowingBuffer) -> Result<()> {
+        let out = Target::Buffer(buffer);
+        while let Some(gap) = buffer.next_gap().await {
+            tokio::select! {
+                result = self.fill(gap.clone(), &out) => result?,
+                // A seek went elsewhere. Keep what arrived and follow it.
+                () = buffer.needs_other_than(&gap) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetch the whole file as fast as possible.
+    async fn fetch_all(&self, out: &Target<'_>) -> Result<()> {
+        use futures::stream::{StreamExt, TryStreamExt};
+        let total = self.stream.lock().unwrap().content_length;
+        futures::stream::iter((0..total).step_by(DOWNLOAD_RANGE as usize))
+            .map(|start| self.fill(start..total.min(start + DOWNLOAD_RANGE), out))
+            .buffer_unordered(PARALLEL)
+            .try_collect()
+            .await
+    }
+
     /// Fetch a range that is missing from `out`, however many requests it takes.
-    async fn fill(&self, mut range: Range<u64>, out: &GrowingBuffer) -> Result<()> {
+    async fn fill(&self, mut range: Range<u64>, out: &Target<'_>) -> Result<()> {
         let mut progress = Instant::now();
         let (mut failures, mut refusals) = (0, 0);
         loop {
@@ -824,6 +963,7 @@ where
                     }
                     false
                 }
+                RangeError::Unsaved(e) => return Err(e).context("save audio"),
             };
             // Another URL can also lead around a broken server or route.
             if refused || failures % 3 == 0 {
@@ -861,7 +1001,7 @@ where
 async fn fetch_range(
     stream: &AudioStream,
     range: &mut Range<u64>,
-    out: &GrowingBuffer,
+    out: &Target<'_>,
 ) -> Result<(), RangeError> {
     let request = stream.http.get(&stream.url).header(
         header::RANGE,
@@ -891,7 +1031,7 @@ async fn fetch_range(
         chunk.truncate((range.end - range.start) as usize);
         let start = range.start;
         range.start += chunk.len() as u64;
-        out.insert(start, chunk);
+        out.store(start, chunk).await.map_err(RangeError::Unsaved)?;
     }
     Ok(())
 }
@@ -958,6 +1098,29 @@ mod resolution_tests {
         assert_eq!(yt.routes(), [Route::Tunnel, Route::Direct, Route::Http3]);
         *yt.detour.lock().unwrap() = Some((Route::Tunnel, Instant::now()));
         assert_eq!(yt.routes(), usual);
+    }
+
+    #[test]
+    fn a_refusal_only_counts_on_its_network() {
+        let yt = youtube();
+        let [wifi, mobile] =
+            ["192.168.0.7", "10.20.0.3"].map(|address| [address.parse().ok(), None]);
+        yt.follow_network(wifi);
+        let later = Instant::now() + DETOUR_MEMORY;
+        *yt.detour.lock().unwrap() = Some((Route::Http3, later));
+        *yt.rate_limit.lock().unwrap() = Some(later);
+        let stream = test_stream("https://example.org/audio".into(), 1);
+        yt.url_cache.lock().unwrap().insert("video".into(), stream);
+        for network in [wifi, Network::default(), wifi] {
+            yt.follow_network(network);
+            assert_eq!(yt.routes()[0], Route::Http3);
+            assert_eq!(*yt.rate_limit.lock().unwrap(), Some(later));
+            assert_eq!(yt.url_cache.lock().unwrap().len(), 1);
+        }
+        yt.follow_network(mobile);
+        assert_eq!(yt.routes()[0], Route::Direct);
+        assert_eq!(*yt.rate_limit.lock().unwrap(), None);
+        assert!(yt.url_cache.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1033,8 +1196,11 @@ mod buffer_tests {
 
     #[tokio::test(start_paused = true)]
     async fn playback_limits_read_ahead_and_follows_the_reader() {
-        const TOTAL: u64 = 16 * READ_AHEAD;
-        let buffer = GrowingBuffer::for_playback(TOTAL as usize);
+        const RATE: u64 = 20_000;
+        let [read_ahead, play_range, refill] =
+            [READ_AHEAD, PLAY_RANGE, REFILL].map(|time| time.as_secs() * RATE);
+        let total = 16 * read_ahead;
+        let buffer = GrowingBuffer::for_playback(total as usize, RATE * 8);
         let fill = |gap: Range<u64>| {
             buffer.insert(
                 gap.start,
@@ -1043,10 +1209,11 @@ mod buffer_tests {
         };
         while let Poll::Ready(gap) = futures::poll!(Box::pin(buffer.next_gap())) {
             fill(gap.unwrap());
-            if buffer.len() as u64 >= READ_AHEAD {
+            if buffer.len() as u64 >= read_ahead {
                 break;
             }
         }
+        buffer.wait_until_ready().unwrap();
         {
             let idle = buffer.next_gap();
             tokio::pin!(idle);
@@ -1056,10 +1223,10 @@ mod buffer_tests {
         let mut reader = buffer.reader();
         reader.read_exact(&mut vec![0; 4096]).unwrap();
         let ahead = buffer.next_gap().await.unwrap();
-        assert_eq!(ahead, READ_AHEAD..READ_AHEAD + PLAY_RANGE);
+        assert_eq!(ahead, read_ahead..read_ahead + play_range);
 
         // A reader that jumps gets its destination and nothing in between.
-        let far = 9 * READ_AHEAD + 123;
+        let far = 9 * read_ahead + 123;
         let waiting = std::thread::spawn(move || {
             reader.seek(SeekFrom::Start(far)).unwrap();
             let mut heard = vec![0; 1000];
@@ -1068,22 +1235,87 @@ mod buffer_tests {
         });
         buffer.needs_other_than(&ahead).await;
         let gap = buffer.next_gap().await.unwrap();
-        assert_eq!(gap, far..far + PLAY_RANGE);
+        assert_eq!(gap, far..far + play_range);
         // A few bytes are not enough to continue without stuttering.
         fill(far..far + 5000);
         std::thread::sleep(Duration::from_millis(50));
         assert!(!waiting.is_finished());
-        fill(far + 5000..far + REFILL);
+        fill(far + 5000..far + refill);
         assert_eq!(waiting.join().unwrap(), vec![7; 1000]);
         assert_eq!(
             buffer.next_gap().await.unwrap(),
-            far + REFILL..far + REFILL + PLAY_RANGE
+            far + refill..far + refill + play_range
         );
+    }
+
+    /// Ten hours, which are 576 MB.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_recording_plays_to_the_end_in_little_memory() {
+        const RATE: u64 = 16_000;
+        const TOTAL: u64 = 36_000 * RATE;
+        let buffer = GrowingBuffer::for_playback(TOTAL as usize, RATE * 8);
+        let mut reader = buffer.reader();
+        let bytes = Bytes::from(vec![7; (PLAY_RANGE.as_secs() * RATE) as usize]);
+        let arrive = async || {
+            let gap = buffer.next_gap().await.unwrap();
+            let bytes = bytes.slice(..(gap.end - gap.start) as usize);
+            buffer.insert(gap.start, bytes);
+            assert!(buffer.len() as u64 <= MEMORY);
+            gap
+        };
+        let mut heard = vec![0; bytes.len()];
+        for _ in 0..TOTAL / bytes.len() as u64 {
+            while buffer.lock().available_to(reader.pos) < reader.pos + heard.len() as u64 {
+                arrive().await;
+            }
+            reader.read_exact(&mut heard).unwrap();
+        }
+        assert_eq!(reader.read(&mut heard).unwrap(), 0);
+        assert!(buffer.len() as u64 > MEMORY - bytes.len() as u64);
+
+        // The last hour is still here, and so is the beginning with its index.
+        let mut reader = buffer.reader();
+        for position in [0, TOTAL - MEMORY * 9 / 10, 0] {
+            reader.seek(SeekFrom::Start(position)).unwrap();
+            reader.read_exact(&mut [0; 1000]).unwrap();
+        }
+        // What came after it arrives again.
+        let next = bytes.len() as u64;
+        assert_eq!(arrive().await, next..2 * next);
+    }
+
+    #[test]
+    fn a_local_file_is_read_where_it_is() {
+        let path = std::env::temp_dir().join("sonzeira-local.bin");
+        let bytes: Vec<u8> = (0..100_000u32).map(|i| (i / 7) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let buffer = GrowingBuffer::open(&path).unwrap();
+        buffer.wait_until_ready().unwrap();
+        assert_eq!(buffer.len(), bytes.len());
+        assert!(buffer.lock().chunks.is_empty());
+        let mut heard = Vec::new();
+        buffer.reader().read_to_end(&mut heard).unwrap();
+        assert_eq!(heard, bytes);
+        // Two readers do not get in each other's way.
+        let (mut early, mut late) = (buffer.reader(), buffer.reader());
+        early.seek(SeekFrom::Start(10)).unwrap();
+        late.seek(SeekFrom::End(-10)).unwrap();
+        let (mut first, mut last) = ([0; 5], [0; 5]);
+        early.read_exact(&mut first).unwrap();
+        late.read_exact(&mut last).unwrap();
+        assert_eq!(
+            (&first[..], &last[..]),
+            (&bytes[10..15], &bytes[99_990..99_995])
+        );
+        early.read_exact(&mut first).unwrap();
+        assert_eq!(first, bytes[15..20]);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!buffer.failed() && GrowingBuffer::open(&path).is_err());
     }
 
     #[test]
     fn a_newer_reader_releases_the_one_left_behind() {
-        let buffer = GrowingBuffer::for_playback(1000);
+        let buffer = GrowingBuffer::for_playback(1000, 0);
         buffer.append(b"heard");
         let mut old = buffer.reader();
         let blocked = std::thread::spawn(move || {
@@ -1131,10 +1363,10 @@ mod buffer_tests {
 
     #[test]
     fn a_truncated_transfer_is_not_a_natural_end_of_track() {
-        let buffer = GrowingBuffer::for_playback(8);
+        let buffer = GrowingBuffer::for_playback(8, 0);
         buffer.append(b"part");
-        buffer.wait_until_ready(4).unwrap();
         buffer.fail("connection reset");
+        assert!(buffer.wait_until_ready().is_err());
         let mut heard = Vec::new();
         buffer.reader().read_to_end(&mut heard).unwrap();
         assert_eq!(heard, b"part");
@@ -1248,12 +1480,15 @@ mod transfer_tests {
         use crate::audio::{Audio, difference, rest, test_webm};
         let file = test_webm(60);
         let total = file.len() as u64;
-        assert!(total > 4 * (READ_AHEAD + PLAY_RANGE), "{total} bytes");
+        let bitrate = test_stream(String::new(), total).bitrate;
+        let [read_ahead, play_range] =
+            [READ_AHEAD, PLAY_RANGE].map(|time| time.as_secs() * bitrate / 8);
+        assert!(total > 4 * (read_ahead + play_range), "{total} bytes");
         let whole = GrowingBuffer::from_vec(file.clone());
         let expected = rest(&mut Audio::open(whole.reader()).unwrap());
         let expected = &expected[52 * 48_000..][..24_000];
         let (url, requests) = serve(file, |_, _| Reply::Whole);
-        let buffer = GrowingBuffer::for_playback(total as usize);
+        let buffer = GrowingBuffer::for_playback(total as usize, bitrate);
         let playing = buffer.clone();
         let fetch =
             tokio::spawn(
@@ -1263,7 +1498,8 @@ mod transfer_tests {
         let heard = tokio::task::spawn_blocking(move || {
             let mut start = Audio::open(player.reader()).unwrap();
             assert!((0..25).all(|_| start.read().is_some()));
-            let mut audio = Audio::open_at(player.reader(), Duration::from_secs(52)).unwrap();
+            let position = Duration::from_secs(52);
+            let mut audio = Audio::open_at(player.reader(), position, |rate| rate).unwrap();
             // The old decoder is not left waiting for its next bytes.
             assert!(rest(&mut start).len() < 52 * 48_000);
             let mut heard = Vec::new();
@@ -1279,7 +1515,7 @@ mod transfer_tests {
         let error = difference(&heard, expected);
         assert!(error < 0.02, "{error}");
         let requests = requests.lock().unwrap();
-        let skipped = READ_AHEAD + 2 * PLAY_RANGE..total * 3 / 4 - PLAY_RANGE;
+        let skipped = read_ahead + 2 * play_range..total * 3 / 4 - play_range;
         assert!(
             requests
                 .iter()
@@ -1346,10 +1582,30 @@ mod transfer_tests {
     }
 
     #[tokio::test]
+    async fn a_download_ends_up_in_its_file() {
+        // The last range is shorter than the others.
+        let file = noise(5 * DOWNLOAD_RANGE as usize + 4321);
+        let total = file.len() as u64;
+        let (url, _) = serve(file.clone(), |_, _| Reply::Whole);
+        let path = std::env::temp_dir().join("sonzeira-download.partial");
+        let saved = tokio::fs::File::create(&path).await.unwrap();
+        save(test_stream(url.clone(), total), saved, no_renewal)
+            .await
+            .unwrap();
+        assert!(std::fs::read(&path).unwrap() == file);
+        // This one cannot be written to, like a full disk. Do not insist.
+        let full = tokio::fs::File::open(&path).await.unwrap();
+        let result = save(test_stream(url, total), full, no_renewal);
+        let result = timeout(Duration::from_secs(5), result).await.unwrap();
+        assert!(result.unwrap_err().is::<io::Error>());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_final_refusal_reaches_the_listener() {
         let (url, requests) = serve(noise(1000), |_, _| Reply::Status(403));
         // YouTube refuses the new network as well.
-        let buffer = GrowingBuffer::for_playback(1000);
+        let buffer = GrowingBuffer::for_playback(1000, 0);
         let refused = transfer(test_stream(url.clone(), 1000), &buffer, async |_, _| {
             Err(AudioUnavailable::VerificationRequired.into())
         })
@@ -1359,9 +1615,9 @@ mod transfer_tests {
             refused.downcast_ref(),
             Some(AudioUnavailable::VerificationRequired)
         ));
-        assert!(buffer.failed() && buffer.wait_until_ready(1).is_err());
+        assert!(buffer.failed() && buffer.wait_until_ready().is_err());
         // Another recording must not continue this one.
-        let buffer = GrowingBuffer::for_playback(1000);
+        let buffer = GrowingBuffer::for_playback(1000, 0);
         let other = url.clone();
         let changed = transfer(test_stream(url, 1000), &buffer, async |_, _| {
             Ok(test_stream(other.clone(), 999))

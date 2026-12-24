@@ -55,9 +55,10 @@ fecha o app para trocar a versão. Depois é só abrir de novo.
 
 ### Busca
 
-O app pergunta ao YouTube por músicas e por vídeos ao mesmo tempo, e alterna as
-duas respostas na lista. Depois pergunta ao YouTube Music o que é cada resultado.
-Ele responde com um tipo, e só esse tipo decide onde o resultado aparece:
+O app pergunta ao YouTube por músicas e por vídeos ao mesmo tempo, no idioma do
+aparelho, e alterna as duas respostas na lista. Depois pergunta ao YouTube Music o que
+é cada resultado. Ele responde com um tipo, e só esse tipo decide onde o resultado
+aparece:
 
 | Tipo no YouTube Music | O que é | Onde aparece |
 |---|---|---|
@@ -78,11 +79,16 @@ precisa ser encontrada antes, por artista, título, versão e duração.
 
 O melhor formato é Opus, com cerca de 130 kbps e 48 kHz (itag 251). O app prefere a
 gravação original a dublagens e à variante com a dinâmica comprimida. Algumas
-gravações só existem em AAC. Essas começam depois de baixar inteiras.
+gravações só existem em AAC. Essas ficam inteiras na memória e começam depois de
+baixar.
 
 A transferência fica cerca de meio minuto à frente do que toca. Avançar leva a
 transferência direto ao novo ponto. Uma conexão que cai é retomada por até dois
 minutos, também na troca entre Wi-Fi e dados móveis.
+
+A duração não tem limite. Em Opus, o app guarda até 64 MB da gravação, cerca de uma
+hora, e busca de novo o que passou disso se a pessoa voltar. Um download vai direto
+para o disco.
 
 As letras vêm do [LRCLIB](https://lrclib.net/docs), que recebe título, artista,
 álbum e duração da música. Os tempos só são usados quando a duração bate, com até
@@ -114,8 +120,8 @@ SIMD. Nesse computador, um segundo de música leva 2 ms em Opus e 0,5 ms em AAC.
 ### Redes que o YouTube recusa
 
 Em alguns endereços, muitas vezes o Wi-Fi de casa, o YouTube responde
-`LOGIN_REQUIRED` a toda música. O app tenta estes caminhos em ordem e lembra por
-30 minutos qual funcionou:
+`LOGIN_REQUIRED` a toda música. O app tenta estes caminhos em ordem e lembra qual
+funcionou, por 30 minutos ou até o aparelho trocar de rede:
 
 1. **TCP**, como qualquer cliente HTTPS.
 2. **HTTP/3** ([`src/http3.rs`](src/http3.rs)). Em dezembro de 2026 o YouTube
@@ -151,9 +157,10 @@ cargo run --release
 
 ### Android
 
-O script foi feito para o Git Bash no Windows. Usa o Android SDK em
-`C:\Android\sdk` com NDK 27.3.13750724 e build-tools 36, JDK 17, CMake, Ninja,
-Python 3 e cargo-apk2.
+O script foi feito para o Git Bash no Windows. Precisa do Android SDK com um NDK e
+build-tools 35 ou mais novas, JDK 17, CMake, Ninja, Python 3 e cargo-apk2. Ele procura
+o SDK em `ANDROID_HOME`, ou em `C:\Android\sdk`, e usa o NDK mais novo que encontrar
+lá. `ANDROID_NDK_ROOT` escolhe outro. O testado é o 27.3.13750724.
 
 ```bash
 cargo install cargo-apk2
@@ -193,7 +200,7 @@ src/
   player.rs       reprodução: fila do decodificador, posição, pausa e volume
   player/         saída de som de cada sistema e foco de áudio
   simd.rs         os cálculos feitos em cada amostra do som
-  cover.rs        capas: os pixels e a cor principal
+  cover.rs        capas: o tamanho, os pixels e a cor principal
   media_session/  notificação, tela de bloqueio e instalador do Android
   storage.rs      biblioteca em disco
   updater.rs      atualização

@@ -22,28 +22,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-/// The phone's volume keys are the only control on its screen.
+/// Until the listener chooses another one. The phone's volume keys are the only
+/// control on its screen.
 const VOLUME: f32 = if cfg!(target_os = "android") {
     1.0
 } else {
     0.8
 };
-
-/// Pick the better total-duration between what the decoder reports and what
-/// the catalog says.
-///
-/// The decoder's value is preferred when it's present and plausible
-/// (≥ 10 s). For streams that haven't fully downloaded yet the WebM
-/// demuxer can return `None` or a short stale duration. Falling back
-/// to the Deezer-provided catalog `SavedTrack.duration` (always a
-/// full-track figure in seconds) keeps the scrub bar honest in that
-/// case.
-fn pick_total(decoder: Option<Duration>, catalog_secs: u32) -> Option<Duration> {
-    let catalog = Duration::from_secs(catalog_secs.into());
-    decoder
-        .filter(|&total| total >= Duration::from_secs(10))
-        .or((!catalog.is_zero()).then_some(catalog))
-}
 
 /// Decoded audio on its way to the output.
 struct Pcm {
@@ -245,8 +230,10 @@ impl PlayerRemote {
         track: &SavedTrack,
         buffer: GrowingBuffer,
     ) -> Result<PreparedSource> {
-        let audio = Audio::open(buffer.reader())?;
-        let total = pick_total(audio.duration(), track.duration);
+        let audio = Audio::open_at(buffer.reader(), Duration::ZERO, output::rate)?;
+        // Not every file tells its length.
+        let catalog = Duration::from_secs(track.duration.into());
+        let total = audio.duration().or((!catalog.is_zero()).then_some(catalog));
         let pcm = decode(audio)?;
         Ok(PreparedSource { pcm, buffer, total })
     }
@@ -284,7 +271,7 @@ impl PlayerRemote {
             .name("esound-seek".into())
             .spawn(move || {
                 let started = std::time::Instant::now();
-                let pcm = Audio::open_at(reader, pos).and_then(decode);
+                let pcm = Audio::open_at(reader, pos, output::rate).and_then(decode);
                 {
                     let mut s = remote.shared.lock().unwrap();
                     if version != s.version {
@@ -310,9 +297,10 @@ impl PlayerRemote {
         }
     }
 
-    /// Play into the output's buffer. This is the system's real-time thread,
-    /// which must neither decode nor wait.
-    fn render(&self, frames: &mut [Frame], rate: u32) {
+    /// Play into the output's buffer. `held` is how much of what it got before
+    /// is still to be heard. This is the system's real-time thread, which must
+    /// neither decode nor wait.
+    fn render(&self, frames: &mut [Frame], rate: u32, held: Duration) {
         // Everybody else holds the lock for less than a microsecond. Giving up
         // at once would be heard as a click.
         let lock = (0..200).find_map(|_| {
@@ -344,13 +332,16 @@ impl PlayerRemote {
         s.last_volume = s.volume;
         silence.fill([0.0; 2]);
         s.frames_played += audio.len() as u64;
+        // Closing the output cuts off what it still holds, so wait until that
+        // is only silence. A broken clock must not make the wait endless.
+        let held = held.min(Duration::from_secs(2)).as_secs_f64() * f64::from(rate);
+        let ended = over && s.starved as f64 >= held;
         s.starved = if silence.is_empty() {
             0
         } else {
             s.starved + silence.len() as u64
         };
-        // Closing the output cuts off what the system has not played yet.
-        if over && s.starved > u64::from(rate) / 8 {
+        if ended {
             s.finished = true;
             // The next song should not wait until the output is checked again.
             let _ = self.output.send(Command::Sync);
@@ -429,7 +420,7 @@ fn run_output(remote: PlayerRemote, commands: mpsc::Receiver<Command>, finished:
             let commands = remote.output.clone();
             let opened = output::open(
                 rate,
-                move |frames| player.render(frames, rate),
+                move |frames, held| player.render(frames, rate, held),
                 move || drop(commands.send(Command::Disconnected(id))),
             );
             match opened {
@@ -470,12 +461,21 @@ impl Player {
         thread::Builder::new()
             .name("esound-output".into())
             .spawn(move || run_output(worker, commands, finished))?;
-        Ok(Self {
+        Ok(Self::with(remote))
+    }
+
+    fn with(remote: PlayerRemote) -> Self {
+        Self {
             remote,
             current: None,
             volume: VOLUME,
             total: None,
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn silent() -> Self {
+        Self::with(PlayerRemote::silent())
     }
 
     pub fn remote(&self) -> PlayerRemote {
@@ -513,7 +513,9 @@ impl Player {
     /// The listener is waiting for audio.
     pub fn is_buffering(&self) -> bool {
         let s = self.remote.shared.lock().unwrap();
-        s.playing() && s.starved > u64::from(s.rate) / 4
+        // At the end of the song, only the output still has something to play.
+        let ending = s.pcm.as_ref().is_some_and(|p| p.frames.is_abandoned());
+        s.playing() && !ending && s.starved > u64::from(s.rate) / 4
     }
     pub fn is_empty(&self) -> bool {
         !self.remote.shared.lock().unwrap().loaded()
@@ -538,6 +540,8 @@ mod tests {
     use std::time::Instant;
 
     const RATE: u32 = 48_000;
+    /// What the output has not played yet, two and a half blocks.
+    const HELD: Duration = Duration::from_millis(25);
 
     /// A player that already plays this file at full volume.
     fn play(file: &[u8]) -> PlayerRemote {
@@ -561,7 +565,7 @@ mod tests {
             let mut frames = [[f32::NAN; 2]; 480];
             let wanted = frames.len().min(count - heard.len());
             let before = remote.shared.lock().unwrap().frames_played;
-            remote.render(&mut frames[..wanted], RATE);
+            remote.render(&mut frames[..wanted], RATE, HELD);
             let after = remote.shared.lock().unwrap().frames_played;
             let (audio, silence) = frames[..wanted].split_at((after - before) as usize);
             assert!(silence.iter().all(|&frame| frame == [0.0; 2]));
@@ -582,14 +586,14 @@ mod tests {
         remote.output = output;
         assert_eq!(hear(&remote, all.len()), all);
         // What the system has not played yet needs the output a little longer.
-        remote.render(&mut [[0.0; 2]; 480], RATE);
-        assert!(!remote.is_paused() && commands.try_recv().is_err());
-        for _ in 0..RATE / 8 / 480 {
-            remote.render(&mut [[0.0; 2]; 480], RATE);
+        for _ in 0..3 {
+            remote.render(&mut [[0.0; 2]; 480], RATE, HELD);
+            assert!(!remote.is_paused() && commands.try_recv().is_err());
         }
+        remote.render(&mut [[0.0; 2]; 480], RATE, HELD);
         assert!(remote.is_paused() && remote.shared.lock().unwrap().finished);
         // Once is enough to go on to the next song.
-        remote.render(&mut [[0.0; 2]; 480], RATE);
+        remote.render(&mut [[0.0; 2]; 480], RATE, HELD);
         assert!(matches!(commands.try_recv(), Ok(Command::Sync)));
         assert!(commands.try_recv().is_err());
     }
@@ -602,7 +606,7 @@ mod tests {
         assert_eq!(hear(&remote, 10_000), all[..10_000]);
         remote.pause();
         let mut frames = [[1.0; 2]; 480];
-        remote.render(&mut frames, RATE);
+        remote.render(&mut frames, RATE, HELD);
         assert!(remote.is_paused() && frames == [[0.0; 2]; 480]);
         remote.resume();
         assert_eq!(hear(&remote, 10_000), all[10_000..20_000]);

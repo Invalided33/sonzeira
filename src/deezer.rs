@@ -10,6 +10,9 @@ use anyhow::{Context, Result};
 
 pub const BASE: &str = "https://api.deezer.com";
 
+/// The longest page of a list. It takes hardly longer than a short one.
+const PAGE: &str = "100";
+
 /// Deezer sometimes labels a live recording only on its album. Keep the
 /// original spelling of the base title for matching another catalog entry.
 fn live_base(title: &str) -> Option<&str> {
@@ -67,11 +70,13 @@ fn prefer_studio_versions(tracks: &mut [SavedTrack], query: &str) {
 #[derive(Clone)]
 pub struct Deezer {
     http: reqwest::Client,
+    base: String,
 }
 
 impl Deezer {
     pub fn new(http: reqwest::Client) -> Self {
-        Self { http }
+        let base = BASE.into();
+        Self { http, base }
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(
@@ -79,7 +84,7 @@ impl Deezer {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<T> {
-        let url = format!("{BASE}{path}");
+        let url = format!("{}{path}", self.base);
         let resp = self
             .http
             .get(&url)
@@ -103,14 +108,11 @@ impl Deezer {
             return Ok(SearchResults::default());
         }
         // Three lightweight parallel calls, one for each search tab.
-        // Bind the query slices so they outlive the joined futures.
-        let tq = [("q", q), ("limit", "40")];
-        let aq = [("q", q), ("limit", "24")];
-        let rq = [("q", q), ("limit", "24")];
+        let list = [("q", q), ("limit", PAGE)];
         let (tracks, albums, artists) = tokio::join!(
-            self.get_json::<DzList<DzTrack>>("/search/track", &tq),
-            self.get_json::<DzList<DzAlbum>>("/search/album", &aq),
-            self.get_json::<DzList<DzArtist>>("/search/artist", &rq),
+            self.get_json::<DzList<DzTrack>>("/search/track", &list),
+            self.get_json::<DzList<DzAlbum>>("/search/album", &list),
+            self.get_json::<DzList<DzArtist>>("/search/artist", &list),
         );
 
         // One missing list is no reason to hide the others.
@@ -170,12 +172,18 @@ impl Deezer {
 
     /// Full album with its track list.
     pub async fn album(&self, id: u64) -> Result<AlbumDetail> {
-        let a: DzAlbum = self.get_json(&format!("/album/{id}"), &[]).await?;
+        let mut a: DzAlbum = self.get_json(&format!("/album/{id}"), &[]).await?;
         let card = AlbumCard::from(a.clone());
-        let tracks = a
-            .tracks
-            .unwrap_or_default()
-            .data
+        let mut tracks = a.tracks.take().unwrap_or_default().data;
+        // The album itself only comes with the first few.
+        let count = a.nb_tracks.unwrap_or_default();
+        if count > tracks.len() as u64 {
+            let list = [("limit", &*count.to_string())];
+            let list = self.get_json(&format!("/album/{id}/tracks"), &list).await;
+            let list: DzList<DzTrack> = list.context("the whole album")?;
+            tracks = list.data;
+        }
+        let tracks = tracks
             .into_iter()
             .map(|mut t| {
                 // Album sub-tracks omit the album block; backfill it.
@@ -202,7 +210,7 @@ impl Deezer {
     /// An artist's top tracks.
     pub async fn artist_top(&self, id: u64) -> Result<Vec<SavedTrack>> {
         let list: DzList<DzTrack> = self
-            .get_json(&format!("/artist/{id}/top"), &[("limit", "50")])
+            .get_json(&format!("/artist/{id}/top"), &[("limit", PAGE)])
             .await?;
         let mut tracks: Vec<_> = list.data.into_iter().map(SavedTrack::from).collect();
         prefer_studio_versions(&mut tracks, "");
@@ -213,6 +221,7 @@ impl Deezer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn track(id: u64, artist: &str, title: &str) -> SavedTrack {
         DzTrack {
@@ -252,5 +261,46 @@ mod tests {
             live_base("Céu Azul Ao Vivo - Chegou Quem Faltava"),
             Some("Céu Azul")
         );
+    }
+
+    #[tokio::test]
+    async fn a_long_album_comes_with_all_of_its_tracks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let tracks = |count: u64| -> Value {
+            let track = |id| json!({"id": id, "title": "Faixa"});
+            json!({"data": (1..=count).map(track).collect::<Vec<_>>()})
+        };
+        let answers = [
+            json!({"id": 7, "title": "Disco", "nb_tracks": 30, "tracks": tracks(25)}),
+            tracks(30),
+            json!({"id": 8, "title": "Compacto", "nb_tracks": 2, "tracks": tracks(2)}),
+        ];
+        let asked = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for answer in answers.map(|answer| answer.to_string()) {
+                let (mut client, _) = server.accept().await.unwrap();
+                let mut request = [0; 1024];
+                let len = client.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..len]);
+                asked.push(request.split(' ').nth(1).unwrap().to_owned());
+                let len = answer.len();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{answer}"
+                );
+                client.write_all(answer.as_bytes()).await.unwrap();
+            }
+            asked
+        });
+        let http = crate::http::client().unwrap();
+        let dz = Deezer { http, base };
+        let tracks = dz.album(7).await.unwrap().tracks;
+        assert!(tracks.iter().map(|track| track.id).eq(1..=30));
+        assert!(tracks.iter().all(|track| track.album == "Disco"));
+        // Most albums need no second question.
+        assert_eq!(dz.album(8).await.unwrap().tracks.len(), 2);
+        let expected = ["/album/7", "/album/7/tracks?limit=30", "/album/8"];
+        assert_eq!(asked.await.unwrap(), expected);
     }
 }

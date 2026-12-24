@@ -87,6 +87,10 @@ enum CoverState {
     Failed,
 }
 
+/// What artwork may take that is out of sight, which is some hundred covers of
+/// lists. Without a limit, it would grow with every page.
+const COVER_MEMORY: usize = 96 << 20;
+
 /// Where the user is in enabling the tunnel for refused networks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TunnelDialog {
@@ -208,7 +212,9 @@ pub struct EsoundApp {
     artist: Option<(ArtistCard, Vec<SavedTrack>)>,
 
     icon: egui::TextureHandle,
-    covers: HashMap<String, CoverState>,
+    /// By link, with the last frame that needed each.
+    covers: HashMap<String, (CoverState, u64)>,
+    frame: u64,
     /// Raw cover bytes kept alongside the decoded egui texture so we
     /// can also hand them to Android's `BitmapFactory` for the
     /// lock-screen / notification album art. Only populated on
@@ -330,8 +336,11 @@ impl EsoundApp {
         Self::with(&cc.egui_ctx, engine, store, player)
     }
 
-    fn with(ctx: &egui::Context, engine: Engine, store: Store, player: Option<Player>) -> Self {
+    fn with(ctx: &egui::Context, engine: Engine, store: Store, mut player: Option<Player>) -> Self {
         let lib = store.load();
+        if let (Some(player), Some(volume)) = (&mut player, lib.volume) {
+            player.set_volume(volume);
+        }
         engine.set_downloads(&lib.downloads);
         if let Some(profile) = &lib.tunnel {
             engine.restore_tunnel(profile.clone());
@@ -362,6 +371,7 @@ impl EsoundApp {
             artist: None,
             icon: ctx.load_texture("icon", icon, smooth),
             covers: HashMap::new(),
+            frame: 0,
             #[cfg(target_os = "android")]
             cover_bytes: HashMap::new(),
             queue: Default::default(),
@@ -619,29 +629,48 @@ impl EsoundApp {
     }
 
     fn install_cover(&mut self, ctx: &egui::Context, url: String, cover: Option<Cover>) {
-        let large = self.now_playing.large_cover.as_mut();
-        let slot = match large.filter(|(large, _)| *large == url) {
-            Some((_, state)) => state,
-            None => match self.covers.get_mut(&url) {
-                Some(state) => {
-                    #[cfg(target_os = "android")]
-                    if let Some(cover) = &cover {
-                        self.cover_bytes.insert(url.clone(), cover.bytes.clone());
-                    }
-                    state
-                }
-                // The large cover of a song that is over.
-                None => return,
-            },
+        let Some((state, _)) = self.covers.get_mut(&url) else {
+            return;
         };
-        *slot = cover.map_or(CoverState::Failed, |cover| {
+        #[cfg(target_os = "android")]
+        if let Some(cover) = &cover {
+            self.cover_bytes.insert(url.clone(), cover.bytes.clone());
+        }
+        *state = cover.map_or(CoverState::Failed, |cover| {
             let texture = ctx.load_texture(&url, cover.image, egui::TextureOptions::default());
             CoverState::Ready(texture, cover.tint)
         });
+        self.forget_covers();
         let track = self.player.as_ref().and_then(|p| p.current.as_ref());
         if track.is_some_and(|track| track.cover.as_ref() == Some(&url)) {
             // The lock screen shows it as well.
             self.sync_media_session(true);
+        }
+    }
+
+    /// Make room, starting with the covers that were out of sight the longest.
+    /// They arrive again when needed. Those of the last frame stay, even if a
+    /// very large screen has more of them than that.
+    fn forget_covers(&mut self) {
+        let size = |state: &CoverState| match state {
+            CoverState::Ready(texture, _) => texture.byte_size(),
+            _ => 0,
+        };
+        let mut total: usize = self.covers.values().map(|(state, _)| size(state)).sum();
+        while total > COVER_MEMORY {
+            let hidden = self
+                .covers
+                .iter()
+                .filter(|(_, (_, frame))| *frame < self.frame);
+            let hidden = hidden.filter(|(_, (state, _))| size(state) > 0);
+            let oldest = hidden.min_by_key(|(_, (_, frame))| *frame);
+            let Some((url, (state, _))) = oldest.map(|(url, cover)| (url.clone(), cover)) else {
+                return;
+            };
+            total -= size(state);
+            self.covers.remove(&url);
+            #[cfg(target_os = "android")]
+            self.cover_bytes.remove(&url);
         }
     }
 
@@ -921,13 +950,30 @@ impl EsoundApp {
     fn load_cover(&mut self, url: Option<&str>) -> Option<(&egui::TextureHandle, Color32)> {
         let url = url.filter(|u| !u.is_empty())?;
         if !self.covers.contains_key(url) {
-            self.covers.insert(url.to_owned(), CoverState::Loading);
+            self.covers.insert(url.to_owned(), (CoverState::Loading, 0));
             self.engine.fetch_cover(url.to_owned());
         }
-        match self.covers.get(url) {
-            Some(CoverState::Ready(texture, tint)) => Some((texture, *tint)),
+        let (state, frame) = self.covers.get_mut(url)?;
+        *frame = self.frame;
+        match state {
+            CoverState::Ready(texture, tint) => Some((texture, *tint)),
             _ => None,
         }
+    }
+
+    /// Artwork for this many pixels on the screen. A smaller one that is here
+    /// already stands in until it arrives, or if there is none.
+    fn sharp_cover(&mut self, url: Option<&str>, pixels: f32) -> Option<&egui::TextureHandle> {
+        let mut url = url?;
+        let sharper = crate::cover::sharper(url, pixels);
+        if let Some(sharper) = &sharper {
+            let ready = self.load_cover(Some(sharper)).is_some();
+            let failed = matches!(self.covers.get(sharper), Some((CoverState::Failed, _)));
+            if ready || !(failed || self.covers.contains_key(url)) {
+                url = sharper;
+            }
+        }
+        self.load_cover(Some(url)).map(|(texture, _)| texture)
     }
 
     /// Request and draw only covers which intersect the viewport. Rows and
@@ -936,7 +982,8 @@ impl EsoundApp {
         if !ui.is_rect_visible(rect) {
             return;
         }
-        if let Some((texture, _)) = self.load_cover(url) {
+        let pixels = rect.width() * ui.ctx().pixels_per_point();
+        if let Some(texture) = self.sharp_cover(url, pixels) {
             paint_square(ui, texture, rect, radius);
             return;
         }
@@ -2175,12 +2222,12 @@ impl EsoundApp {
             (
                 rect.left_center(),
                 egui::Align2::LEFT_CENTER,
-                format_time(progress * total),
+                clock((progress * total) as u32),
             ),
             (
                 rect.right_center(),
                 egui::Align2::RIGHT_CENTER,
-                format_time(total),
+                clock(total as u32),
             ),
         ] {
             ui.painter()
@@ -2336,8 +2383,16 @@ impl EsoundApp {
     fn volume(&mut self, ui: &mut egui::Ui) {
         if let Some(p) = self.player.as_mut() {
             let mut volume = p.volume;
-            ui.add(egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false));
+            let slider = ui.add(egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false));
+            slider.widget_info(|| {
+                egui::WidgetInfo::slider(ui.is_enabled(), f64::from(volume), "Volume")
+            });
             p.set_volume(volume);
+            // Not at every step on the way there.
+            if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                self.lib.volume = Some(volume);
+                self.store.save(&self.lib);
+            }
             ui.label(
                 RichText::new(icons::SPEAKER_HIGH)
                     .size(16.0)
@@ -2693,11 +2748,6 @@ fn paint_square(ui: &egui::Ui, texture: &egui::TextureHandle, rect: Rect, radius
         .paint_at(ui, rect);
 }
 
-fn format_time(secs: f32) -> String {
-    let s = secs.max(0.0) as u32;
-    format!("{}:{:02}", s / 60, s % 60)
-}
-
 /// Android safe-area insets in **logical points**.
 ///
 /// Edge-to-edge is mandatory on Android 15+, so without padding our bottom
@@ -2813,6 +2863,7 @@ impl EsoundApp {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
+        self.frame += 1;
         let ctx = ui.ctx().clone();
         // Two layouts, one decision: anything narrower than 640 logical
         // points goes mobile. That covers every phone portrait and leaves

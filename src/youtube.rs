@@ -13,6 +13,7 @@
 
 use crate::http3::{self, Http3, Reply};
 use anyhow::{Context, Result, bail};
+use icu_normalizer::properties::{CanonicalDecompositionBorrowed, Decomposed};
 use reqwest::{StatusCode, header};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -21,10 +22,26 @@ use std::time::Duration;
 
 const YTI_HOST: &str = "https://www.youtube.com";
 const YTI_DOMAIN: &str = "www.youtube.com";
-const MUSIC_HOST: &str = "https://music.youtube.com";
-const MUSIC_CLIENT_VERSION: &str = "1.20250101.01.00";
 
 // ---- InnerTube clients ---------------------------------------------------
+
+/// A website, as its services know it. They answer versions of any year alike.
+struct Site {
+    host: &'static str,
+    client: &'static str,
+    version: &'static str,
+}
+
+const WEB: Site = Site {
+    host: YTI_HOST,
+    client: "WEB",
+    version: "2.20250101.00.00",
+};
+const MUSIC: Site = Site {
+    host: "https://music.youtube.com",
+    client: "WEB_REMIX",
+    version: "1.20250101.01.00",
+};
 
 // Restrict the large search response to the song metadata used below.
 const MUSIC_FIELDS: &str = concat!(
@@ -45,7 +62,8 @@ macro_rules! queue_song {
     () => {
         concat!(
             "playlistPanelVideoRenderer(title/runs/text,shortBylineText/runs/text,",
-            "longBylineText/runs/text,thumbnail/thumbnails(url,width),",
+            "longBylineText/runs(text,navigationEndpoint/browseEndpoint/browseId),",
+            "thumbnail/thumbnails(url,width),",
             "lengthText/runs/text,videoId,selected,navigationEndpoint/watchEndpoint/",
             "watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType)"
         )
@@ -94,20 +112,24 @@ pub struct Recommendation {
     pub cover: Option<String>,
 }
 
-/// Language and country. The listener's decide what comes first, and in
-/// English the names of generated channels are known.
-type Locale = (&'static str, &'static str);
-const LISTENER: Locale = ("pt", "BR");
-const ENGLISH: Locale = ("en", "US");
+/// In English, the names of generated channels are known.
+const ENGLISH: &str = "en";
+
+/// The listener's language, such as "pt". It decides what comes first.
+fn language() -> String {
+    let locale = sys_locale::get_locale().unwrap_or_default();
+    match locale.split(['-', '_']).next() {
+        Some(language) if !language.is_empty() => language.to_lowercase(),
+        // Like the app itself.
+        _ => "pt".into(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchKind {
     Songs,
     Videos,
 }
-
-const WEB_CLIENT_NAME: &str = "WEB";
-const WEB_CLIENT_VERSION: &str = "2.20250101.00.00";
 
 /// The whole answer also describes every video format and the page's ads.
 const PLAYER_FIELDS: &str = concat!(
@@ -249,32 +271,16 @@ impl Innertube {
     /// every call. A missing queue is an error, never a title-search fallback.
     pub async fn recommendations(&self, video_id: &str) -> Result<Vec<Recommendation>> {
         anyhow::ensure!(valid_video_id(video_id), "invalid YouTube Music seed");
-        let (language, country) = LISTENER;
         let body = json!({
-            "context": {"client": {
-                "clientName": "WEB_REMIX", "clientVersion": MUSIC_CLIENT_VERSION,
-                "hl": language, "gl": country
-            }},
             "videoId": video_id,
             "playlistId": format!("RDAMVM{video_id}"),
             "isAudioOnly": true,
             "enablePersistentPlaylistPanel": true,
             "tunerSettingValue": "AUTOMIX_SETTING_NORMAL"
         });
-        let response: Value = self
-            .http
-            .post(format!("{MUSIC_HOST}/youtubei/v1/next?prettyPrint=false"))
-            .query(&[("fields", QUEUE_FIELDS)])
-            .json(&body)
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .context("request YouTube Music recommendations")?
-            .error_for_status()
-            .context("YouTube Music recommendations unavailable")?
-            .json()
-            .await
-            .context("decode YouTube Music queue")?;
+        let response = self
+            .ask(&MUSIC, "next", QUEUE_FIELDS, &language(), body)
+            .await?;
         let tracks = parse_recommendations(&response, video_id)?;
         log::info!(
             "YouTube Music radio {video_id}: {} recommendations, next '{}' by '{}' ({})",
@@ -321,7 +327,7 @@ impl Innertube {
 
     /// The videos for a query, best match first.
     pub async fn find(&self, query: &str, kind: SearchKind) -> Result<Vec<String>> {
-        let response = self.search(query, kind, LISTENER).await?;
+        let response = self.search(query, kind, &language()).await?;
         Ok(collect_candidates(&response, kind)
             .into_iter()
             .map(|candidate| candidate.video_id.to_owned())
@@ -332,76 +338,60 @@ impl Innertube {
     /// The names of videos, in their order, and whether YouTube Music lists
     /// them as music. Leaves out what cannot be played there.
     pub async fn describe(&self, ids: &[String]) -> Result<Vec<(bool, Recommendation)>> {
-        let (language, country) = LISTENER;
-        let body = json!({
-            "context": {"client": {
-                "clientName": "WEB_REMIX", "clientVersion": MUSIC_CLIENT_VERSION,
-                "hl": language, "gl": country
-            }},
-            "videoIds": ids
-        });
-        let response: Value = self
-            .http
-            .post(format!(
-                "{MUSIC_HOST}/youtubei/v1/music/get_queue?prettyPrint=false"
-            ))
-            .query(&[("fields", DESCRIBE_FIELDS)])
-            .json(&body)
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .context("POST /youtubei/v1/music/get_queue")?
-            .error_for_status()
-            .context("YouTube Music queue unavailable")?
-            .json()
-            .await
-            .context("decode YouTube Music queue")?;
+        let body = json!({ "videoIds": ids });
+        let response = self
+            .ask(
+                &MUSIC,
+                "music/get_queue",
+                DESCRIBE_FIELDS,
+                &language(),
+                body,
+            )
+            .await?;
         Ok(parse_descriptions(&response))
     }
 
-    async fn search(
-        &self,
-        query: &str,
-        kind: SearchKind,
-        (language, country): Locale,
-    ) -> Result<Value> {
-        let (host, client, version, filter, fields) = match kind {
-            SearchKind::Songs => (
-                MUSIC_HOST,
-                "WEB_REMIX",
-                MUSIC_CLIENT_VERSION,
-                "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D",
-                MUSIC_FIELDS,
-            ),
-            SearchKind::Videos => (
-                YTI_HOST,
-                WEB_CLIENT_NAME,
-                WEB_CLIENT_VERSION,
-                "EgIQAQ%3D%3D",
-                VIDEO_FIELDS,
-            ),
+    async fn search(&self, query: &str, kind: SearchKind, language: &str) -> Result<Value> {
+        let (site, filter, fields) = match kind {
+            SearchKind::Songs => (&MUSIC, "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D", MUSIC_FIELDS),
+            SearchKind::Videos => (&WEB, "EgIQAQ%3D%3D", VIDEO_FIELDS),
         };
-        let body = json!({
-            "context": {"client": {
-                "clientName": client, "clientVersion": version,
-                "hl": language, "gl": country
-            }},
-            "query": query,
-            "params": filter
-        });
-        self.http
-            .post(format!("{host}/youtubei/v1/search?prettyPrint=false"))
-            .query(&[("fields", fields)])
-            .json(&body)
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .context("POST /youtubei/v1/search")?
-            .error_for_status()
-            .context("search non-2xx")?
-            .json()
-            .await
-            .context("decode /search response")
+        let body = json!({"query": query, "params": filter});
+        self.ask(site, "search", fields, language, body).await
+    }
+
+    /// Ask a website for some fields of what it knows. YouTube goes by the
+    /// country of the connection. Where it has no music, or not the language,
+    /// it refuses or says nothing, and then gets asked like in its own country.
+    async fn ask(
+        &self,
+        site: &Site,
+        service: &str,
+        fields: &str,
+        language: &str,
+        mut body: Value,
+    ) -> Result<Value> {
+        let url = format!("{}/youtubei/v1/{service}?prettyPrint=false", site.host);
+        let home = json!({"hl": ENGLISH, "gl": "US"});
+        let mut client = json!({ "hl": language });
+        loop {
+            let last = client == home;
+            client["clientName"] = site.client.into();
+            client["clientVersion"] = site.version.into();
+            body["context"] = json!({ "client": client });
+            let request = self.http.post(&url).query(&[("fields", fields)]);
+            let request = request.timeout(Duration::from_secs(8)).json(&body);
+            let response = request.send().await;
+            let response = response.with_context(|| format!("ask YouTube, {service}"))?;
+            if last || response.status() != StatusCode::BAD_REQUEST {
+                let answer: Value = response.error_for_status()?.json().await?;
+                if last || says_something(&answer) {
+                    return Ok(answer);
+                }
+            }
+            log::info!("YouTube has no {service} for {language} in this country");
+            client = home.clone();
+        }
     }
 
     /// Select only a directly available audio format supported by the decoder.
@@ -479,8 +469,7 @@ impl Innertube {
             return Ok(session);
         }
         let body = json!({"context": {"client": {
-            "clientName": WEB_CLIENT_NAME, "clientVersion": WEB_CLIENT_VERSION,
-            "hl": "en", "gl": "US"
+            "clientName": WEB.client, "clientVersion": WEB.version, "hl": "en", "gl": "US"
         }}});
         let url = format!("{YTI_HOST}/youtubei/v1/visitor_id?prettyPrint=false");
         let reply = link.post(&url, &[], &body).await;
@@ -574,6 +563,16 @@ impl Innertube {
     }
 }
 
+/// An answer without any of the fields asked for still has the empty boxes
+/// around them.
+fn says_something(answer: &Value) -> bool {
+    match answer {
+        Value::Object(fields) => fields.values().any(says_something),
+        Value::Array(items) => items.iter().any(says_something),
+        _ => true,
+    }
+}
+
 fn check_playability(response: &Value) -> Result<()> {
     let field = |name| {
         response
@@ -636,8 +635,9 @@ fn text_of(v: &Value) -> Option<Cow<'_, str>> {
     join_runs(v.get("runs")?.as_array()?)
 }
 
+/// "4:19", or "4.19" in some languages.
 fn parse_length(s: &str) -> Option<u32> {
-    s.split(':').try_fold(0u32, |total, part| {
+    s.split([':', '.']).try_fold(0u32, |total, part| {
         total
             .checked_mul(60)?
             .checked_add(part.trim().parse().ok()?)
@@ -737,17 +737,17 @@ fn queue_song(r: &Value) -> Option<Recommendation> {
                 .min_by_key(|(_, width)| width.abs_diff(300))
         })
         .map(|(url, _)| url.to_owned());
-    // Songs say "Artist • Album • Year", videos "Artist • 34 mi de
-    // visualizações • 104 mil marcações".
-    let long = r
-        .get("longBylineText")
-        .and_then(text_of)
-        .unwrap_or_default();
-    let details: Vec<_> = long.split(" • ").collect();
-    let album = match details.as_slice() {
-        [_, album, year] if year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()) => *album,
-        _ => "",
+    // Songs say "Artist • Album • Year", with a link to the page of the album.
+    // Videos say "Artist • 34 mi de visualizações • 104 mil marcações".
+    let is_album = |run: &&Value| {
+        run.pointer("/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(Value::as_str)
+            .is_some_and(|page| page.starts_with("MPREb_"))
     };
+    let byline = r.pointer("/longBylineText/runs").and_then(Value::as_array);
+    let album = byline
+        .and_then(|runs| runs.iter().find(is_album)?.get("text")?.as_str())
+        .unwrap_or_default();
     Some(Recommendation {
         video_id: id.to_owned(),
         title: title.into_owned(),
@@ -851,27 +851,41 @@ fn collect_candidates(root: &Value, kind: SearchKind) -> Vec<Candidate<'_>> {
     out
 }
 
+/// Take the accents off a letter. Other marks, such as those that make another
+/// syllable in Japanese, are not in this range and stay.
+fn without_accents(mut c: char) -> char {
+    const LETTERS: CanonicalDecompositionBorrowed = CanonicalDecompositionBorrowed::new();
+    while let Decomposed::Expansion(letter, '\u{0300}'..='\u{036f}') = LETTERS.decompose(c) {
+        c = letter;
+    }
+    c
+}
+
+/// Lowercase words without accents and punctuation, which differ between
+/// catalogs and which people leave out when they type.
 pub(crate) fn normalize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = false;
     for c in s.chars().flat_map(char::to_lowercase) {
-        let folded = match c {
-            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' => 'u',
-            'ç' => 'c',
-            'ñ' => 'n',
+        // Unicode counts the strokes as part of these letters.
+        let (letter, second) = match without_accents(c) {
             '\'' | '’' | '\u{0300}'..='\u{036f}' => continue,
-            _ => c,
+            'ø' => ('o', None),
+            'ł' => ('l', None),
+            'đ' => ('d', None),
+            'ı' => ('i', None),
+            'ß' => ('s', Some('s')),
+            'æ' => ('a', Some('e')),
+            'œ' => ('o', Some('e')),
+            c => (c, None),
         };
-        if folded.is_alphanumeric() {
+        if letter.is_alphanumeric() {
             if space {
                 out.push(' ');
                 space = false;
             }
-            out.push(folded);
+            out.push(letter);
+            out.extend(second);
         } else {
             space = !out.is_empty();
         }
@@ -1315,12 +1329,21 @@ mod tests {
 
     #[test]
     fn youtube_music_says_which_videos_are_music() {
-        let item = |id: &str, kind: Option<&str>, byline: &str| {
+        // Each part of a line can link to a page. Its name depends on the
+        // language, but not its id.
+        let byline = |parts: &[(&str, &str)]| -> Value {
+            let part = |(text, page): &(&str, &str)| {
+                let link = json!({"browseEndpoint": {"browseId": page}});
+                json!({"text": text, "navigationEndpoint": link})
+            };
+            parts.iter().map(part).collect()
+        };
+        let item = |id: &str, kind: Option<&str>, byline: &Value| {
             let mut video = json!({
                 "videoId": id,
                 "title": {"runs": [{"text": "Amor a Três (Ao Vivo)"}]},
                 "shortBylineText": {"runs": [{"text": "Príncipe"}]},
-                "longBylineText": {"runs": [{"text": byline}]},
+                "longBylineText": {"runs": byline},
                 "lengthText": {"runs": [{"text": "4:02"}]}
             });
             if let Some(kind) = kind {
@@ -1332,12 +1355,19 @@ mod tests {
             }
             json!({"content": {"playlistPanelVideoRenderer": video}})
         };
-        let views = "Príncipe • 34 mi de visualizações • 104 mil marcações";
+        let artist = ("Príncipe", "UCprincipe");
+        let views = &byline(&[artist, (" • 34 mi de visualizações", "")]);
+        let song = &byline(&[
+            artist,
+            (" • ", ""),
+            ("Londres", "MPREb_1"),
+            (" • 2019年", ""),
+        ]);
         let mut blocked = item("lessonlesso", Some("UGC"), views);
         blocked["content"]["playlistPanelVideoRenderer"]["title"] = json!({});
         let found = parse_descriptions(&json!({"queueDatas": [
             item("3mheNafgN80", Some("OMV"), views),
-            item("songsongson", Some("ATV"), "Príncipe • Londres • 2019"),
+            item("songsongson", Some("ATV"), song),
             item("concertconc", Some("OFFICIAL_SOURCE_MUSIC"), views),
             item("karaokekara", Some("UGC"), views),
             item("podcastpodc", Some("PODCAST_EPISODE"), views),
@@ -1349,6 +1379,95 @@ mod tests {
         assert_eq!(found[0].1.album, "");
         assert_eq!(found[1].1.album, "Londres");
         assert_eq!(found[0].1.duration_secs, 242);
+    }
+
+    #[test]
+    fn an_empty_answer_is_told_from_one_with_results() {
+        let boxes = |inside: Value| json!({"contents": {"tabs": [{"content": inside}, {}]}});
+        assert!(!says_something(&json!({})));
+        assert!(!says_something(&boxes(json!({"contents": [{}]}))));
+        assert!(says_something(&boxes(json!({"videoId": "3mheNafgN80"}))));
+    }
+
+    #[tokio::test]
+    async fn a_country_without_music_gets_the_answers_of_another() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = Site {
+            host: format!("http://{}", server.local_addr().unwrap()).leak(),
+            client: "WEB",
+            version: "1",
+        };
+        let clients = tokio::spawn(async move {
+            let mut clients = Vec::new();
+            for (status, answer) in [
+                ("400 Bad Request", ""),
+                ("200 OK", r#"{"videoId": "3mheNafgN80"}"#),
+                ("200 OK", r#"{"contents": [{}]}"#),
+                ("200 OK", r#"{"videoId": "3mheNafgN80"}"#),
+                // At home, one question is enough.
+                ("200 OK", r#"{"videoId": "3mheNafgN80"}"#),
+            ] {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut request = String::new();
+                while !request.ends_with('}') {
+                    let mut part = [0; 4096];
+                    let len = socket.read(&mut part).await.unwrap();
+                    assert_ne!(len, 0);
+                    request += std::str::from_utf8(&part[..len]).unwrap();
+                }
+                let (_, question) = request.split_once("\r\n\r\n").unwrap();
+                let question: Value = serde_json::from_str(question).unwrap();
+                assert_eq!(question["query"], "amor");
+                clients.push(question["context"]["client"].clone());
+                let len = answer.len();
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{answer}"
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+            clients
+        });
+        let yt = Innertube::new(crate::http::client().unwrap());
+        for _ in 0..3 {
+            let query = json!({"query": "amor"});
+            let answer = yt.ask(&site, "search", "videoId", "pt", query).await;
+            assert_eq!(answer.unwrap()["videoId"], "3mheNafgN80");
+        }
+        let here = json!({"clientName": "WEB", "clientVersion": "1", "hl": "pt"});
+        let home = json!({"clientName": "WEB", "clientVersion": "1", "hl": "en", "gl": "US"});
+        let expected = [&here, &home, &here, &home, &here];
+        assert!(clients.await.unwrap().iter().eq(expected));
+    }
+
+    #[test]
+    fn lengths_are_understood_in_every_language() {
+        for text in ["4:19", "04:19", "4.19"] {
+            assert_eq!(parse_length(text), Some(259));
+        }
+        assert_eq!(parse_length("10:01:01"), Some(36_061));
+        assert_eq!(parse_length("ao vivo"), None);
+    }
+
+    #[test]
+    fn names_are_compared_without_accents_in_any_alphabet() {
+        for (name, plain) in [
+            ("Ação, Céu & Avião", "acao ceu aviao"),
+            ("Beyoncé – Halo", "beyonce halo"),
+            ("Björk's Jóga", "bjorks joga"),
+            ("Dvořák: Žluťoučký kůň", "dvorak zlutoucky kun"),
+            ("Świętokrzyska Łódź", "swietokrzyska lodz"),
+            ("İstanbul Şarkısı", "istanbul sarkisi"),
+            ("Sơn Tùng M-TP: Chạy Ngay Đi", "son tung m tp chay ngay di"),
+            ("Røyksopp, Sigur Rós & Ænima", "royksopp sigur ros aenima"),
+            ("Café (e\u{301}te\u{301})", "cafe ete"),
+            ("Большой Ёлка", "большои елка"),
+            // These marks make other letters, not accents.
+            ("ガラスの仮面", "ガラスの仮面"),
+            ("사랑했나봐", "사랑했나봐"),
+        ] {
+            assert_eq!(normalize(name), plain);
+        }
     }
 
     #[test]
