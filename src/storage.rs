@@ -10,7 +10,81 @@ use crate::tunnel::Profile;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+/// Writes files one after the other. Nobody has to wait for the disk, which
+/// takes long enough to be seen.
+#[derive(Clone)]
+pub(crate) struct Saver(mpsc::Sender<Job>);
+
+enum Job {
+    Save(PathBuf, Vec<u8>),
+    /// Tell when everything before this is done.
+    Report(mpsc::Sender<()>),
+}
+
+impl Saver {
+    fn start() -> Self {
+        let (jobs, queue) = mpsc::channel();
+        let work = move || {
+            for job in queue {
+                match job {
+                    Job::Save(path, bytes) => {
+                        if let Err(e) = replace(&path, &bytes) {
+                            log::warn!("save {}: {e}", path.display());
+                        }
+                    }
+                    Job::Report(done) => drop(done.send(())),
+                }
+            }
+        };
+        let thread = thread::Builder::new().name("esound-save".into());
+        if let Err(e) = thread.spawn(work) {
+            log::warn!("nothing can be saved: {e}");
+        }
+        Self(jobs)
+    }
+
+    pub fn save(&self, path: PathBuf, bytes: Vec<u8>) {
+        let _ = self.0.send(Job::Save(path, bytes));
+    }
+
+    /// Wait until everything is on the disk, unless the disk hangs.
+    fn finish(&self) {
+        let (done, finished) = mpsc::channel();
+        if self.0.send(Job::Report(done)).is_ok() {
+            let _ = finished.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+/// Replace a file completely or not at all. If the power failed while the old
+/// one was written over, there would be neither of them.
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let new = path.with_extension("new");
+    let mut file = File::create(&new)?;
+    file.write_all(bytes)?;
+    // Otherwise the new name can reach the disk before the contents do.
+    file.sync_all()?;
+    drop(file);
+    // On Windows, a virus scanner can hold on to either of them for a moment.
+    let mut tries = 1..=20;
+    while let Err(e) = std::fs::rename(&new, path) {
+        if e.kind() != io::ErrorKind::PermissionDenied || tries.next().is_none() {
+            return Err(e);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Windows has no such thing, and keeps names by itself.
+    #[cfg(unix)]
+    File::open(path.parent().unwrap_or(path))?.sync_all()?;
+    Ok(())
+}
 
 /// The catalog and radio use different track IDs for the same recording.
 /// Only index files accepted by restore_downloads or fully written by the
@@ -246,6 +320,13 @@ fn is_legacy_preview(path: &Path, dir: &Path, track: &SavedTrack) -> bool {
 pub struct Store {
     config_file: PathBuf,
     downloads_dir: PathBuf,
+    saver: Saver,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.saver.finish();
+    }
 }
 
 impl Store {
@@ -260,6 +341,7 @@ impl Store {
         Self {
             config_file: base.join("library.json"),
             downloads_dir,
+            saver: Saver::start(),
         }
     }
 
@@ -308,21 +390,35 @@ impl Store {
     }
 
     pub fn load(&self) -> Library {
-        let mut lib: Library = match std::fs::read(&self.config_file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => Library::default(),
-        };
+        let mut lib: Library = read(&self.config_file);
         lib.restore_downloads(&self.downloads_dir);
         lib
     }
 
     pub fn save(&self, lib: &Library) {
-        if let Ok(json) = serde_json::to_vec_pretty(lib)
-            && let Err(e) = std::fs::write(&self.config_file, json)
-        {
-            log::warn!("failed to save library: {e}");
+        match serde_json::to_vec_pretty(lib) {
+            Ok(json) => self.saver.save(self.config_file.clone(), json),
+            Err(e) => log::warn!("the library cannot be saved: {e}"),
         }
     }
+}
+
+/// What a file says, or the default if there is none. One that nobody can read
+/// is put aside. The next save would otherwise finish what is left of it.
+fn read<T: Default + serde::de::DeserializeOwned>(path: &Path) -> T {
+    let result = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::from),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return T::default(),
+        Err(e) => Err(e),
+    };
+    result.unwrap_or_else(|e| {
+        let aside = path.with_extension("damaged.json");
+        log::warn!("{} is kept as {}: {e}", path.display(), aside.display());
+        if let Err(e) = std::fs::rename(path, &aside) {
+            log::warn!("put it aside: {e}");
+        }
+        T::default()
+    })
 }
 
 #[cfg(test)]
@@ -412,6 +508,114 @@ mod tests {
         assert_eq!(restored.downloads.len(), 2);
         assert_eq!(restored.local_path(52), file.to_str());
         assert_eq!(restored.local_path(3), file.to_str());
+    }
+
+    /// A folder that is gone when the test ends, whatever its outcome.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let name = format!("sonzeira-{name}-{}", std::process::id());
+            let folder = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir(&folder).unwrap();
+            Self(folder)
+        }
+
+        fn files(&self) -> Vec<String> {
+            let files = std::fs::read_dir(&self.0).unwrap();
+            let files = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+            let mut files: Vec<_> = files.collect();
+            files.sort();
+            files
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_library_is_complete_on_the_disk_at_any_moment() {
+        let folder = Folder::new("safe");
+        let favorites = |path: &Path| {
+            let lib: Library = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            lib.favorites.len() as u64
+        };
+        let store = Store::at(&folder.0);
+        let file = store.config_file.clone();
+        let mut lib = Library::default();
+        lib.toggle_favorite(&song(1));
+        store.save(&lib);
+        store.saver.finish();
+        // The power can fail whenever this looks.
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let looks = thread::scope(|threads| {
+            let watcher = threads.spawn(|| {
+                let (mut looks, mut last) = (0, 0);
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let count = favorites(&file);
+                    assert!(count >= last, "an older one came back");
+                    (looks, last) = (looks + 1, count);
+                }
+                looks
+            });
+            for id in 2..=60 {
+                lib.toggle_favorite(&song(id));
+                store.save(&lib);
+            }
+            // The app ends with the last ones still on their way.
+            drop(store);
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            watcher.join().unwrap()
+        });
+        assert!(looks > 0);
+        assert_eq!(favorites(&file), 60);
+        assert_eq!(folder.files(), ["downloads", "library.json"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_looks_into_the_library_delays_its_save() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = Folder::new("held");
+        let store = Store::at(&folder.0);
+        std::fs::write(&store.config_file, "{}").unwrap();
+        let mut held = File::options();
+        // Others may read, but neither write nor rename.
+        let held = held.read(true).share_mode(1).open(&store.config_file);
+        let mut lib = Library::default();
+        lib.toggle_favorite(&song(7));
+        store.save(&lib);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(std::fs::read(&store.config_file).unwrap(), b"{}");
+        drop(held.unwrap());
+        store.saver.finish();
+        assert_eq!(store.load().favorites.len(), 1);
+    }
+
+    #[test]
+    fn a_library_nobody_can_read_is_kept() {
+        let folder = Folder::new("damaged");
+        let mut lib = Library::default();
+        lib.toggle_favorite(&song(7));
+        let whole = serde_json::to_vec(&lib).unwrap();
+        // This is what a power cut left behind before.
+        for damaged in [&whole[..whole.len() / 2], b""] {
+            let store = Store::at(&folder.0);
+            std::fs::write(&store.config_file, damaged).unwrap();
+            assert!(store.load().favorites.is_empty());
+            store.save(&lib);
+            drop(store);
+            let kept = std::fs::read(folder.0.join("library.damaged.json")).unwrap();
+            assert_eq!(kept, damaged);
+            assert_eq!(Store::at(&folder.0).load().favorites.len(), 1);
+        }
+        // One that was not finished is none.
+        std::fs::write(folder.0.join("library.new"), &whole[..9]).unwrap();
+        assert_eq!(Store::at(&folder.0).load().favorites.len(), 1);
     }
 
     #[test]

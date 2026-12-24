@@ -586,7 +586,7 @@ impl GrowingBuffer {
     }
 
     /// Store bytes that were missing so far.
-    fn insert(&self, start: u64, bytes: Bytes) {
+    pub(crate) fn insert(&self, start: u64, bytes: Bytes) {
         if bytes.is_empty() {
             return;
         }

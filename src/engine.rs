@@ -293,12 +293,7 @@ impl EngineHandle {
         );
 
         let total = stream.content_length as usize;
-        // The MP4 demuxer visits every fragment before the first sample.
-        let buf = if stream.mime.starts_with("audio/mp4") {
-            GrowingBuffer::with_capacity(total)
-        } else {
-            GrowingBuffer::for_playback(total, stream.bitrate)
-        };
+        let buf = GrowingBuffer::for_playback(total, stream.bitrate);
         let fetch = {
             let (buf, title) = (buf.clone(), track.title.clone());
             async move {

@@ -14,6 +14,7 @@
 //! Whoever plays the audio gets whole packets. Handing out single samples
 //! took as long as decoding them.
 
+mod fragments;
 mod resampler;
 
 pub use crate::simd::Frame;
@@ -22,6 +23,7 @@ pub use resampler::Resampler;
 use crate::simd;
 use crate::source::{GrowingBuffer, GrowingReader};
 use anyhow::{Context, Result, anyhow};
+use fragments::Fragments;
 use opus_head_sys as opus_sys;
 use std::io::{Read, Seek};
 use std::ops::Range;
@@ -31,7 +33,7 @@ use symphonia::core::audio::{AudioBufferRef, Signal};
 use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, Packet, SeekMode, SeekTo};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::TimeBase;
@@ -118,9 +120,32 @@ enum Codec {
     Other(Box<dyn Decoder>),
 }
 
+/// Read what a file says about its audio.
+fn container(source: Box<dyn MediaSource>, webm: bool) -> Result<Box<dyn FormatReader>> {
+    let stream = MediaSourceStream::new(source, Default::default());
+    let options = FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
+    };
+    if webm {
+        // The probe can look for metadata at the end, which blocks on a
+        // stream that is still growing.
+        let format = MkvReader::try_new(stream, &options);
+        return Ok(Box::new(format.context("open WebM container")?));
+    }
+    let (hint, metadata) = (Hint::new(), MetadataOptions::default());
+    let found = get_probe().format(&hint, stream, &options, &metadata);
+    Ok(found.context("unknown audio format")?.format)
+}
+
 /// The audio of one file or stream.
 pub struct Audio {
     format: Box<dyn FormatReader>,
+    /// Where `format` can begin, if it cannot go back.
+    fragments: Option<Fragments>,
+    /// The second from which the packets' timestamps count. The encoder puts
+    /// something before the actual audio, and that is before zero.
+    begin: f64,
     codec: Codec,
     /// The id of the track. Packets of all tracks arrive interleaved.
     track: u32,
@@ -128,12 +153,8 @@ pub struct Audio {
     base: Option<TimeBase>,
     rate: u32,
     duration: Option<Duration>,
-    /// Frames that the encoder put before the actual audio, from the OpusHead.
-    /// Packet timestamps count them too.
-    pre_skip: u64,
-    /// The first frame to be heard, counted like the timestamps. Decoding
-    /// starts a little earlier.
-    start: u64,
+    /// The position to be heard first. Decoding starts a little earlier.
+    start: Duration,
     /// The last packet, and the part of it that is still to be handed out.
     frames: Vec<Frame>,
     fresh: Range<usize>,
@@ -143,7 +164,7 @@ pub struct Audio {
 impl Audio {
     /// Open audio as it is, at its beginning.
     pub fn open(reader: GrowingReader) -> Result<Self> {
-        Self::open_for(reader, |rate| rate)
+        Self::open_for(reader, Duration::ZERO, |rate| rate)
     }
 
     /// Open audio at a position, for an output that plays audio of one rate at
@@ -154,23 +175,25 @@ impl Audio {
         output: impl Fn(u32) -> u32,
     ) -> Result<Self> {
         let from_start = reader.clone();
-        let mut audio = Self::open_for(reader, &output)?;
+        let mut audio = Self::open_for(reader, Duration::ZERO, &output)?;
         if position.is_zero() {
             return Ok(audio);
         }
         if let Err(e) = audio.seek(position) {
             // Some files carry no index. Decoding up to the position still works.
             log::info!("no direct seek to {position:?}: {e:#}");
-            audio = Self::open_for(from_start, output)?;
-            audio.start = audio.frame_at(position);
-            audio.fresh.start = audio.fresh.end.min(audio.start as usize);
+            audio = Self::open_for(from_start, position, output)?;
         }
         Ok(audio)
     }
 
     /// Tell the format by the content. Old downloads and imported files can
     /// have an extension that does not match it.
-    fn open_for(mut reader: GrowingReader, output: impl Fn(u32) -> u32) -> Result<Self> {
+    fn open_for(
+        mut reader: GrowingReader,
+        start: Duration,
+        output: impl Fn(u32) -> u32,
+    ) -> Result<Self> {
         let mut header = [0; 10];
         reader
             .read_exact(&mut header)
@@ -183,27 +206,23 @@ impl Audio {
         } else {
             reader.rewind()?;
         }
-        let stream = MediaSourceStream::new(Box::new(reader), Default::default());
-        let options = FormatOptions {
-            enable_gapless: true,
-            ..Default::default()
+        let fragments = match &header[4..8] {
+            b"ftyp" => Fragments::find(&reader).context("read the index")?,
+            _ => None,
         };
-        let format = if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
-            // The probe can look for metadata at the end, which blocks on a
-            // stream that is still growing.
-            Box::new(MkvReader::try_new(stream, &options).context("open WebM container")?)
-        } else {
-            let (hint, metadata) = (Hint::new(), MetadataOptions::default());
-            let found = get_probe().format(&hint, stream, &options, &metadata);
-            found.context("unknown audio format")?.format
+        let webm = header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
+        let (file, mut begin) = match &fragments {
+            Some(fragments) => fragments.at(Duration::ZERO)?,
+            None => (Box::new(reader) as _, 0.0),
         };
+        let format = container(file, webm)?;
         let mut tracks = format.tracks().iter();
         let track = tracks
             .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
             .context("no audio track")?;
         let params = &track.codec_params;
         // Only the first packet tells the rate of other codecs for certain.
-        let (mut rate, mut pre_skip) = (OPUS_RATE, 0);
+        let mut rate = OPUS_RATE;
         let codec = if params.codec == CODEC_TYPE_OPUS {
             // OpusHead layout (RFC 7845 §5.1):
             //   bytes 0..8   "OpusHead" magic
@@ -222,8 +241,8 @@ impl Audio {
             rate = decoder.rate;
             let head = params.extra_data.as_deref().unwrap_or_default();
             if let Some([_, _, low, high, ..]) = head.strip_prefix(b"OpusHead") {
-                let skip = u64::from(u16::from_le_bytes([*low, *high]));
-                pre_skip = skip * u64::from(rate) / u64::from(OPUS_RATE);
+                let skip = u16::from_le_bytes([*low, *high]);
+                begin = -f64::from(skip) / f64::from(OPUS_RATE);
             }
             Codec::Opus(decoder)
         } else {
@@ -232,15 +251,17 @@ impl Audio {
         };
         let duration = params.time_base.zip(params.n_frames);
         let duration = duration.map(|(base, count)| Duration::from(base.calc_time(count)));
+        let duration = fragments.as_ref().map(Fragments::duration).or(duration);
         let mut audio = Self {
             track: track.id,
             base: params.time_base,
             duration: duration.filter(|duration| !duration.is_zero()),
             format,
+            fragments,
+            begin,
             codec,
             rate,
-            pre_skip,
-            start: pre_skip,
+            start,
             frames: Vec::new(),
             fresh: 0..0,
             over: false,
@@ -257,10 +278,6 @@ impl Audio {
 
     pub fn duration(&self) -> Option<Duration> {
         self.duration
-    }
-
-    fn frame_at(&self, position: Duration) -> u64 {
-        self.pre_skip + (position.as_secs_f64() * f64::from(self.rate)).round() as u64
     }
 
     /// Packets build on the previous ones, so decode this much of the audio
@@ -283,15 +300,20 @@ impl Audio {
 
     /// Continue from another position, exactly.
     pub fn seek(&mut self, position: Duration) -> Result<()> {
-        let position = self.duration.map_or(position, |end| position.min(end));
-        self.start = self.frame_at(position);
+        self.start = self.duration.map_or(position, |end| position.min(end));
         self.fresh = 0..0;
         match &mut self.codec {
             Codec::Opus(decoder) => decoder.reset(),
             Codec::Other(decoder) => decoder.reset(),
         }
+        let pre_roll = self.pre_roll();
+        if let Some(fragments) = &self.fragments {
+            let (file, begin) = fragments.at(self.start.saturating_sub(pre_roll))?;
+            (self.format, self.begin) = (container(file, false)?, begin);
+        }
+        let from = self.start.as_secs_f64() - self.begin - pre_roll.as_secs_f64();
         let to = SeekTo::Time {
-            time: position.saturating_sub(self.pre_roll()).into(),
+            time: Duration::from_secs_f64(from.max(0.0)).into(),
             track_id: Some(self.track),
         };
         self.over = match self.format.seek(SeekMode::Accurate, to) {
@@ -315,9 +337,9 @@ impl Audio {
         Some(&self.frames[fresh])
     }
 
-    /// Decode packets until there is something to hear.
+    /// Decode the next packet. What is before the start is not to be heard.
     fn decode(&mut self) {
-        while self.fresh.is_empty() && !self.over {
+        while !self.over {
             let packet = match self.format.next_packet() {
                 Ok(packet) if packet.track_id() == self.track => packet,
                 Ok(_) => continue,
@@ -334,8 +356,11 @@ impl Audio {
                     let base = self.base.unwrap_or(TimeBase::new(1, self.rate));
                     let ticks = u128::from(packet.ts()) * u128::from(base.numer);
                     let first = ticks * u128::from(self.rate) / u128::from(base.denom);
-                    let early = self.start.saturating_sub(first as u64);
+                    let begin = self.start.as_secs_f64() - self.begin;
+                    let begin = (begin * f64::from(self.rate)).round() as u64;
+                    let early = begin.saturating_sub(first as u64);
                     self.fresh = count.min(early as usize)..count;
+                    return;
                 }
                 // A damaged packet should not end the song. MP3 also has some
                 // after a seek that build on packets before the pre-roll.
@@ -589,6 +614,45 @@ mod tests {
             let expected = &all[(millis as f64 * 22.05).round() as usize..];
             assert_eq!(rest(&mut audio), expected, "after {millis} ms");
         }
+    }
+
+    /// AAC in the layout of YouTube, with a fragment for every 2.048 s. One
+    /// packet of 64 ms comes before the audio.
+    const CHIRP: &[u8] = include_bytes!("audio/chirp.m4a");
+
+    #[test]
+    fn a_seek_in_fragments_continues_from_the_exact_sample() {
+        let buffer = GrowingBuffer::from_vec(CHIRP.to_vec());
+        let mut audio = Audio::open(buffer.reader()).unwrap();
+        assert_eq!(audio.duration(), Some(Duration::from_secs(12)));
+        let all = rest(&mut audio);
+        // Whole packets, but the first one was before the audio.
+        assert_eq!((audio.rate(), all.len()), (16_000, 188 * 1024));
+        // Forward, back, and around the beginning of a fragment.
+        for millis in [500, 11_950, 1_983, 1_984, 1_985, 3_700, 7_321, 0] {
+            audio.seek(Duration::from_millis(millis)).unwrap();
+            let (heard, expected) = (rest(&mut audio), &all[millis as usize * 16..]);
+            assert_eq!(heard.len(), expected.len(), "after {millis} ms");
+            let error = difference(&heard, expected);
+            assert!(error < 0.0001, "off by {error} after {millis} ms");
+        }
+        audio.seek(Duration::from_secs(60)).unwrap();
+        assert!(rest(&mut audio).len() < 1024);
+    }
+
+    #[test]
+    fn fragments_that_do_not_play_are_not_needed() {
+        let buffer = GrowingBuffer::with_capacity(CHIRP.len());
+        // The index and the first fragment, and then the third and the fourth.
+        for range in [0..4_520, 7_924..14_787] {
+            buffer.insert(range.start as u64, CHIRP[range].to_vec().into());
+        }
+        // Anything else would now be the end.
+        buffer.seal();
+        let mut audio = Audio::open(buffer.reader()).unwrap();
+        assert_eq!(audio.duration(), Some(Duration::from_secs(12)));
+        audio.seek(Duration::from_millis(7_000)).unwrap();
+        assert_eq!(rest(&mut audio).len(), (4 * 2_048 - 64 - 7_000) * 16);
     }
 
     #[test]

@@ -669,6 +669,8 @@ fn the_volume_is_the_same_the_next_time() {
     let saved = || Store::at(&folder).load().volume;
     assert_eq!(saved(), None);
     device.drag(slider.center(), vec2(-0.25 * slider.width(), 0.0));
+    // Closing it waits for the disk, as the end of the app does.
+    device.app.store = Store::at(&folder);
     let volume = saved().unwrap();
     assert!((0.1..0.4).contains(&volume), "{volume}");
 
