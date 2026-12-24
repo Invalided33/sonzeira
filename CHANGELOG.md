@@ -1,5 +1,9 @@
 # Novidades
 
+## 0.2.1
+
+- No Android, o app avisa que vai fechar para atualizar.
+
 ## 0.2.0
 
 - **Atualização pelo app**: o botão no alto do Início (no computador, no fim da

@@ -1791,6 +1791,10 @@ impl EsoundApp {
         let dir = self.store.dir().to_owned();
         self.engine.install_update(update.clone(), dir);
         self.update = UpdateState::Installing(update, 0.0);
+        // Android ends the app, and it can only come back with a tap.
+        if cfg!(target_os = "android") {
+            self.notify("O app fecha para atualizar. Depois é só abrir de novo.");
+        }
     }
 
     fn library_tabs(&mut self, ui: &mut egui::Ui) {

@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "esound-rs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "android-activity",
  "android_logger",

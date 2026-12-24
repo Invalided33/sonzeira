@@ -47,7 +47,8 @@ avisar que não conhece o autor.
 O botão <kbd>⟳</kbd> no alto do Início procura uma versão nova. No computador ele
 fica no fim da barra lateral. O app também procura ao abrir, e o botão vira "Atualizar"
 quando encontra. Um toque baixa e instala, e a biblioteca continua no lugar. Na
-primeira vez, o Android pede autorização para o Sonzeira instalar apps.
+primeira vez, o Android pede autorização para o Sonzeira instalar apps. Ele também
+fecha o app para trocar a versão. Depois é só abrir de novo.
 
 ## Como funciona
 
