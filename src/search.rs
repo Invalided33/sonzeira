@@ -4,44 +4,93 @@
 //! many concerts, duets and medleys were only ever uploaded as videos. YouTube
 //! Music then says what each of them is, see [`Innertube::describe`], so
 //! nothing here has to guess from titles or lengths. Every result plays exactly
-//! the recording it names.
+//! the recording it names. Artists, albums and podcasts are its own as well.
 //!
-//! Artists and albums come from Deezer, and also the songs if YouTube fails.
+//! Without an answer from there, Deezer has songs and albums.
 
 use crate::deezer::Deezer;
-use crate::models::{SavedTrack, SearchResults};
+use crate::models::{Follow, Item, Kind, Layout, SavedTrack, SearchResults, Shelf};
 use crate::youtube::{Innertube, SearchKind};
 use anyhow::Result;
 use std::collections::HashSet;
-use std::time::Duration;
-use tokio::time::timeout;
-
-/// The catalog alone is a good answer too. Do not hold it back for longer.
-const PATIENCE: Duration = Duration::from_secs(6);
 
 /// Fails only if neither service has an answer.
 pub async fn search(dz: &Deezer, yt: &Innertube, query: &str) -> Result<SearchResults> {
-    let (catalog, found) = tokio::join!(dz.search(query), timeout(PATIENCE, recordings(yt, query)));
-    let found = found.map_err(anyhow::Error::from).flatten();
-    match (catalog, found) {
-        (catalog, Ok((tracks, videos))) => Ok(SearchResults {
-            tracks,
-            videos,
-            ..catalog.unwrap_or_else(|e| {
-                log::warn!("catalog search: {e:#}");
-                SearchResults::default()
-            })
-        }),
-        (Ok(catalog), Err(e)) => {
-            log::warn!("YouTube search: {e:#}");
-            Ok(catalog)
+    let list = |kind, title, layout| list(yt, query, kind, title, layout);
+    let (found, artists, albums, shows, mut episodes) = tokio::join!(
+        songs(dz, yt, query),
+        list(SearchKind::Artists, "", Layout::Rows),
+        list(SearchKind::Albums, "", Layout::Grid),
+        list(SearchKind::Podcasts, "Podcasts", Layout::Sideways),
+        list(SearchKind::Episodes, "Episódios", Layout::Rows),
+    );
+    let mut found = found?;
+    found.artists = artists;
+    if !albums.is_empty() {
+        found.albums = albums;
+    }
+    // The videos can have other episodes than the list of them.
+    let videos = std::mem::take(&mut found.podcasts);
+    let mut videos = videos.into_iter().flat_map(|shelf| shelf.items).peekable();
+    if episodes.is_empty() && videos.peek().is_some() {
+        episodes.push(Shelf::of_tracks("Episódios", Vec::new(), Follow::Radio));
+    }
+    if let Some(shelf) = episodes.last_mut() {
+        let known: HashSet<_> = shelf.tracks().map(|track| track.id).collect();
+        let is_new = |item: &Item| matches!(item, Item::Track(t, _) if !known.contains(&t.id));
+        shelf.items.extend(videos.filter(is_new));
+    }
+    found.podcasts = shows.into_iter().chain(episodes).collect();
+    Ok(found)
+}
+
+/// One of the lists that YouTube Music has for a query. It is a choice, so what
+/// is below an entry does not follow it.
+async fn list(
+    yt: &Innertube,
+    query: &str,
+    kind: SearchKind,
+    title: &str,
+    layout: Layout,
+) -> Vec<Shelf> {
+    let shelves = yt.list(query, kind).await.unwrap_or_else(|e| {
+        log::warn!("YouTube Music's {kind:?}: {e:#}");
+        Vec::new()
+    });
+    let shelf = |shelf| Shelf {
+        title: title.into(),
+        layout,
+        follow: Follow::Radio,
+        ..shelf
+    };
+    shelves.into_iter().map(shelf).collect()
+}
+
+async fn songs(dz: &Deezer, yt: &Innertube, query: &str) -> Result<SearchResults> {
+    let mut results = SearchResults::default();
+    match recordings(yt, query).await {
+        Ok(found) => {
+            let mut episodes = Vec::new();
+            for track in found {
+                let list = match track.kind {
+                    Kind::Music => &mut results.tracks,
+                    Kind::Video => &mut results.videos,
+                    Kind::Episode => &mut episodes,
+                };
+                list.push(track);
+            }
+            results.podcasts = vec![Shelf::of_tracks("", episodes, Follow::Radio)];
+            Ok(results)
         }
-        (Err(e), Err(_)) => Err(e),
+        Err(e) => {
+            log::warn!("YouTube search: {e:#}");
+            dz.search(query).await
+        }
     }
 }
 
-/// The music for a query, and the videos that are something else.
-async fn recordings(yt: &Innertube, query: &str) -> Result<(Vec<SavedTrack>, Vec<SavedTrack>)> {
+/// What YouTube and YouTube Music play for a query, best match first.
+async fn recordings(yt: &Innertube, query: &str) -> Result<Vec<SavedTrack>> {
     let (songs, videos) = tokio::join!(
         yt.find(query, SearchKind::Songs),
         yt.find(query, SearchKind::Videos)
@@ -51,14 +100,7 @@ async fn recordings(yt: &Innertube, query: &str) -> Result<(Vec<SavedTrack>, Vec
         (Err(e), Err(_)) => return Err(e),
         (songs, videos) => (songs.unwrap_or_default(), videos.unwrap_or_default()),
     };
-    let ids = take_turns(songs, videos);
-    let (music, other): (Vec<_>, Vec<_>) = yt
-        .describe(&ids)
-        .await?
-        .into_iter()
-        .partition(|(is_music, _)| *is_music);
-    let tracks = |found: Vec<(bool, _)>| found.into_iter().map(|(_, r)| SavedTrack::from(r));
-    Ok((tracks(music).collect(), tracks(other).collect()))
+    yt.describe(&take_turns(songs, videos)).await
 }
 
 /// Both lists have the best match first.

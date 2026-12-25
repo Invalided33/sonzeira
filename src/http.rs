@@ -21,6 +21,13 @@ pub fn client() -> Result<reqwest::Client> {
     Ok(builder()?.build()?)
 }
 
+/// Finds nobody to talk to, so that tests of the UI do not bother any service.
+#[cfg(test)]
+pub(crate) fn nowhere() -> Result<reqwest::Client> {
+    let closed = reqwest::Proxy::all("http://127.0.0.1:9")?;
+    Ok(builder()?.proxy(closed).build()?)
+}
+
 /// The same handshake on every platform, so that a check on the PC says what
 /// the phone gets.
 pub(crate) fn tls() -> Result<ClientConfig> {

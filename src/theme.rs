@@ -61,6 +61,26 @@ pub fn scroll_area() -> egui::ScrollArea {
     })
 }
 
+/// The list in a dialog, as high as its entries but not above `height`. By
+/// itself, it would only get the room that the last list in there had.
+pub fn short_list(height: f32) -> egui::ScrollArea {
+    scroll_area().max_height(height).min_scrolled_height(height)
+}
+
+/// A row that goes on to the side. A mouse can drag it like a finger does,
+/// because most of them have no wheel for that direction.
+pub fn sideways() -> egui::ScrollArea {
+    use egui::scroll_area::{DragScroll, ScrollBarVisibility, ScrollSource};
+    egui::ScrollArea::horizontal()
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+        .scroll_source(ScrollSource {
+            drag: DragScroll::Always,
+            ..Default::default()
+        })
+        .on_drag_cursor(egui::CursorIcon::Grabbing)
+}
+
 /// Install the theme and fonts. Call once at app startup.
 pub fn apply(ctx: &egui::Context) {
     install_fonts(ctx);

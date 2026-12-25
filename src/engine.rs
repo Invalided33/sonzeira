@@ -8,10 +8,10 @@ use crate::deezer::Deezer;
 use crate::lyrics::{self, Lyrics};
 use crate::models::*;
 use crate::player::PlayerRemote;
-use crate::queue::QueueSnapshot;
+use crate::queue::{Found, QueueSnapshot, Request};
 use crate::search;
 use crate::source::{self, GrowingBuffer, Playable, YouTubeSource};
-use crate::storage::DownloadIndex;
+use crate::storage::{Begun, DownloadIndex, Places};
 use crate::tunnel::{self, Profile};
 use crate::updater::{self, Update};
 use crate::youtube::Innertube;
@@ -23,19 +23,14 @@ use std::time::{Duration, Instant};
 
 /// A result produced by a background task, consumed by the UI.
 pub enum Event {
-    Home {
-        chart: Vec<SavedTrack>,
-        releases: Vec<AlbumCard>,
-    },
+    /// A shelf of the start page, or `None` if it failed.
+    Home(HomePart, Option<Shelf>),
     /// `None` without a connection.
     Search(String, Option<SearchResults>),
-    Album(AlbumDetail),
-    ArtistTop {
-        artist: ArtistCard,
-        tracks: Vec<SavedTrack>,
-    },
-    /// The album or artist with this id did not load.
-    PageFailed(u64),
+    /// The page that was opened under this number, or `None` if it failed.
+    Page(u64, Option<Box<Page>>),
+    /// How a list goes on that ended like this, or `None` if it failed.
+    More(Rest, Option<(Vec<Item>, Option<Rest>)>),
     Cover(String, Option<Cover>),
     /// `None` when the lyrics service does not know the track.
     Lyrics(u64, anyhow::Result<Option<Lyrics>>),
@@ -56,6 +51,44 @@ pub enum Event {
     /// The new tunnel is in use. Keep the profile for the next start.
     TunnelReady(Profile),
     TunnelFailed,
+}
+
+/// The shelves of the start page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HomePart {
+    Releases,
+    Shows,
+    Chart,
+}
+
+impl HomePart {
+    /// From the top.
+    pub const ALL: [Self; 3] = [Self::Releases, Self::Shows, Self::Chart];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Releases => "Lançamentos",
+            Self::Shows => "Podcasts",
+            Self::Chart => "Em alta",
+        }
+    }
+}
+
+/// At most this much of an episode is heard twice if the app ends without
+/// notice.
+const KEEP_PLACE: Duration = Duration::from_secs(10);
+
+/// The episode in the player.
+struct Listening {
+    track: SavedTrack,
+    /// Remembers the place every now and then.
+    keeper: tokio::task::AbortHandle,
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.keeper.abort();
+    }
 }
 
 type PlaybackSlot = Arc<std::sync::Mutex<Option<PendingPlayback>>>;
@@ -116,9 +149,51 @@ pub struct EngineHandle {
     downloads: Arc<std::sync::Mutex<DownloadIndex>>,
     player_remote: Arc<std::sync::Mutex<Option<PlayerRemote>>>,
     pending_play: PlaybackSlot,
+    places: Arc<std::sync::Mutex<Places>>,
+    listening: Arc<std::sync::Mutex<Option<Listening>>>,
 }
 
 impl EngineHandle {
+    /// The player got to the end of a track by itself.
+    pub fn track_ended(&self) {
+        let episode = self.listening.lock().unwrap().take();
+        if let Some(episode) = episode {
+            self.places.lock().unwrap().forget(episode.track.id);
+        }
+        self.media_next();
+    }
+
+    /// Remember where the listener is in an episode.
+    pub fn keep_place(&self) {
+        let listening = self.listening.lock().unwrap();
+        let remote = self.player_remote.lock().unwrap();
+        if let (Some(episode), Some(remote)) = (&*listening, &*remote) {
+            let position = remote.position();
+            self.places.lock().unwrap().keep(&episode.track, position);
+        }
+    }
+
+    fn listen_to(&self, track: &SavedTrack, total: Option<Duration>) {
+        if track.kind != Kind::Episode {
+            return;
+        }
+        let mut track = track.clone();
+        if let Some(total) = total {
+            track.duration = total.as_secs() as u32;
+        }
+        let handle = self.clone();
+        let keeper = self.rt.spawn(async move {
+            loop {
+                tokio::time::sleep(KEEP_PLACE).await;
+                handle.keep_place();
+            }
+        });
+        *self.listening.lock().unwrap() = Some(Listening {
+            track,
+            keeper: keeper.abort_handle(),
+        });
+    }
+
     pub fn media_next(&self) -> bool {
         self.step(true)
     }
@@ -139,8 +214,8 @@ impl EngineHandle {
 
     fn step(&self, forward: bool) -> bool {
         let (track, refill) = self.queue.lock().unwrap().request_step(forward);
-        if let Some((generation, seed)) = refill {
-            self.fetch_radio(generation, seed);
+        if let Some(request) = refill {
+            self.fetch_following(request);
         }
         if let Some(track) = track {
             self.start_play(track, Duration::ZERO);
@@ -150,26 +225,16 @@ impl EngineHandle {
         }
     }
 
-    fn fetch_radio(&self, generation: u64, seed: SavedTrack) {
+    fn fetch_following(&self, request: Request) {
         let handle = self.clone();
         self.rt.spawn(async move {
-            let video = handle.yt.match_video(&seed).await;
-            let result = match &video {
-                Ok(id) => {
-                    Innertube::new(handle.http.clone())
-                        .recommendations(id)
-                        .await
-                }
-                Err(e) => Err(anyhow::anyhow!("radio seed unavailable: {e}")),
-            };
-            if let Err(e) = &result {
-                log::warn!("YouTube Music radio: {e}");
+            let found = handle.following(&request).await;
+            if let Err(e) = &found {
+                log::warn!("what follows '{}': {e:#}", request.seed.title);
             }
-            let next = handle.queue.lock().unwrap().complete_radio(
-                generation,
-                video.ok(),
-                result.unwrap_or_default(),
-            );
+            let mut queue = handle.queue.lock().unwrap();
+            let next = queue.complete(request.generation, found.ok());
+            drop(queue);
             handle.ctx.request_repaint();
             if let Some(track) = next {
                 handle.start_play(track, Duration::ZERO);
@@ -177,8 +242,47 @@ impl EngineHandle {
         });
     }
 
+    /// What comes after a track: more of the page or the playlist, what the
+    /// podcast has after this episode, or songs that go with this one.
+    async fn following(&self, request: &Request) -> anyhow::Result<Found> {
+        let yt = Innertube::new(self.http.clone());
+        if let Follow::Page { rest, common } = &request.follow {
+            let (items, rest) = yt.more(rest, common).await?;
+            let tracks = items.into_iter().filter_map(Item::into_track).collect();
+            return Ok(Found {
+                tracks,
+                rest,
+                ..Found::default()
+            });
+        }
+        let video = self.yt.match_video(&request.seed).await?;
+        let list = match &request.follow {
+            Follow::List(list) => Some(list.clone()),
+            _ if request.seed.kind == Kind::Episode => {
+                let mut pages = request.seed.pages.clone();
+                if !pages.iter().any(|page| page.kind == PageKind::Podcast) {
+                    pages = yt
+                        .describe(std::slice::from_ref(&video))
+                        .await?
+                        .pop()
+                        .map_or(pages, |t| t.pages);
+                }
+                let list = pages.iter().find_map(PageLink::episodes);
+                Some(list.context("an episode of no podcast")?.to_owned())
+            }
+            _ => None,
+        };
+        let tracks = yt.following(&video, list.as_deref()).await?;
+        Ok(Found {
+            video: Some(video),
+            tracks,
+            rest: None,
+        })
+    }
+
     /// Resolve the best source for a track and make its audio available.
-    /// Remote URLs are resolved only for full-length recordings.
+    /// Remote URLs are resolved only for full-length recordings. An episode
+    /// goes on from where the listener was, unless `start` says otherwise.
     fn start_play(&self, track: SavedTrack, start: Duration) {
         let (yt, tx, ctx) = (self.yt.clone(), self.tx.clone(), self.ctx.clone());
         let remote_slot = self.player_remote.clone();
@@ -199,16 +303,24 @@ impl EngineHandle {
         if let Some(previous) = pending.take() {
             previous.abort();
         }
+        self.keep_place();
+        *self.listening.lock().unwrap() = None;
+        let start = if start.is_zero() {
+            self.places.lock().unwrap().of(track.id)
+        } else {
+            start
+        };
         // Do not keep playing the previous song behind an unavailable one.
         if let Some(remote) = remote_slot.lock().unwrap().as_ref() {
             remote.clear_source();
             crate::media_session::refresh_playback();
         }
         Engine::emit(&tx, &ctx, Event::PlaybackStarted);
-        let radio = self.queue.lock().unwrap().request_radio();
-        if let Some((generation, seed)) = radio {
-            self.fetch_radio(generation, seed);
+        let refill = self.queue.lock().unwrap().request_more();
+        if let Some(request) = refill {
+            self.fetch_following(request);
         }
+        let handle = self.clone();
         let active = self.pending_play.clone();
         let downloads = self.downloads.clone();
         let play = self.rt.spawn(async move {
@@ -220,17 +332,19 @@ impl EngineHandle {
                     .for_radio(&track)
                     .map(str::to_owned);
             }
-            let result = Self::load_buffer(yt, &track, &active).await;
-            let result = result.and_then(|buffer| {
-                let remote = remote_slot
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .context("Audio output unavailable")?;
-                let prepared =
-                    PlayerRemote::prepare_source(&track, buffer).context("Playback error")?;
-                Ok((remote, prepared))
-            });
+            let result = async {
+                let buffer = Self::load_buffer(yt, &track, &active).await?;
+                let remote = remote_slot.lock().unwrap().clone();
+                let remote = remote.context("Audio output unavailable")?;
+                let source = track.clone();
+                // The audio at `start` may still have to be downloaded.
+                let prepared = tokio::task::spawn_blocking(move || {
+                    PlayerRemote::prepare_source(&source, buffer, start)
+                });
+                let prepared = prepared.await.context("Decoder task died")?;
+                anyhow::Ok((remote, prepared.context("Playback error")?))
+            };
+            let result = result.await;
 
             // Aborting a task does not interrupt synchronous decoder setup.
             // Serialize only the final installation and event with start_play.
@@ -251,9 +365,7 @@ impl EngineHandle {
                 }
                 Ok((remote, prepared)) => {
                     let total = remote.install_source(prepared);
-                    if !start.is_zero() {
-                        remote.seek(start);
-                    }
+                    handle.listen_to(&track, total);
                     let mut snap = crate::media_session::Snapshot::from_track(
                         &track,
                         remote.position(),
@@ -354,15 +466,20 @@ pub struct Engine {
     /// after it creates the `Player`.
     player_remote: Arc<std::sync::Mutex<Option<PlayerRemote>>>,
     pending_play: PlaybackSlot,
+    places: Arc<std::sync::Mutex<Places>>,
+    listening: Arc<std::sync::Mutex<Option<Listening>>>,
 }
 
 impl Engine {
     pub fn new(ctx: egui::Context) -> anyhow::Result<Self> {
+        Self::with(ctx, crate::http::client()?)
+    }
+
+    pub(crate) fn with(ctx: egui::Context, http: reqwest::Client) -> anyhow::Result<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(3)
             .enable_all()
             .build()?;
-        let http = crate::http::client()?;
         let dz = Deezer::new(http.clone());
         let yt = Arc::new(YouTubeSource::new(http.clone())?);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -378,11 +495,13 @@ impl Engine {
             downloads: Arc::default(),
             player_remote: Arc::default(),
             pending_play: Arc::default(),
+            places: Arc::default(),
+            listening: Arc::default(),
         })
     }
 
-    pub fn set_queue(&self, tracks: Vec<SavedTrack>, pos: usize, radio: bool) {
-        self.queue.lock().unwrap().replace(tracks, pos, radio);
+    pub fn set_queue(&self, tracks: Vec<SavedTrack>, pos: usize, follow: Follow) {
+        self.queue.lock().unwrap().replace(tracks, pos, follow);
     }
 
     pub fn play_next(&self, track: SavedTrack) {
@@ -393,11 +512,25 @@ impl Engine {
     pub fn remove_from_queue(&self, index: usize) {
         let mut queue = self.queue.lock().unwrap();
         queue.remove(index);
-        let refill = queue.request_radio();
+        let refill = queue.request_more();
         drop(queue);
-        if let Some((generation, seed)) = refill {
-            self.handle().fetch_radio(generation, seed);
+        if let Some(request) = refill {
+            self.handle().fetch_following(request);
         }
+    }
+
+    pub(crate) fn set_places(&self, places: Places) {
+        *self.places.lock().unwrap() = places;
+    }
+
+    /// The episodes to go on with.
+    pub fn begun(&self) -> Arc<Vec<Begun>> {
+        self.places.lock().unwrap().all()
+    }
+
+    /// The listener is through with an episode.
+    pub fn forget_place(&self, id: u64) {
+        self.places.lock().unwrap().forget(id);
     }
 
     pub fn set_downloads(&self, tracks: &[SavedTrack]) {
@@ -445,6 +578,8 @@ impl Engine {
             downloads: self.downloads.clone(),
             player_remote: self.player_remote.clone(),
             pending_play: self.pending_play.clone(),
+            places: self.places.clone(),
+            listening: self.listening.clone(),
         }
     }
 
@@ -494,18 +629,30 @@ impl Engine {
 
     // ---- catalog actions -------------------------------------------------
 
-    pub fn load_home(&self) {
+    /// Load a shelf of the start page.
+    pub fn load_home(&self, part: HomePart) {
         let (dz, tx, ctx) = (self.dz.clone(), self.tx.clone(), self.ctx.clone());
+        let yt = Innertube::new(self.http.clone());
         self.rt.spawn(async move {
-            let (chart, releases) = tokio::join!(dz.chart_tracks(), dz.new_releases());
-            Engine::emit(
-                &tx,
-                &ctx,
-                Event::Home {
-                    chart: chart.unwrap_or_default(),
-                    releases: releases.unwrap_or_default(),
-                },
-            );
+            let title = part.title();
+            let shelf = async {
+                let shelf = match part {
+                    HomePart::Releases => {
+                        Shelf::of_cards(title, Layout::Sideways, dz.new_releases().await?)
+                    }
+                    HomePart::Shows => yt.shows().await?,
+                    HomePart::Chart => {
+                        Shelf::of_tracks(title, dz.chart_tracks().await?, Follow::Radio)
+                    }
+                };
+                anyhow::ensure!(!shelf.items.is_empty(), "there are none");
+                Ok(shelf)
+            };
+            let shelf = shelf.await;
+            if let Err(e) = &shelf {
+                log::warn!("{title}: {e:#}");
+            }
+            Engine::emit(&tx, &ctx, Event::Home(part, shelf.ok()));
         });
     }
 
@@ -521,33 +668,42 @@ impl Engine {
         });
     }
 
-    pub fn open_album(&self, id: u64) {
+    /// Load a page and report it under this number.
+    pub fn open(&self, number: u64, link: Link) {
         let (dz, tx, ctx) = (self.dz.clone(), self.tx.clone(), self.ctx.clone());
+        let (source, yt) = (self.yt.clone(), Innertube::new(self.http.clone()));
         self.rt.spawn(async move {
-            match dz.album(id).await {
-                Ok(a) => {
-                    Engine::emit(&tx, &ctx, Event::Album(a));
+            let page = async {
+                match &link {
+                    Link::Album(id) => dz.album(*id).await,
+                    Link::Page(link) => yt.page(link).await,
+                    Link::Maker(track) => {
+                        let video = source.match_video(track).await?;
+                        let found = yt.describe(&[video]).await?;
+                        let mut pages = found.iter().flat_map(|track| &track.pages);
+                        let by = pages.find(|page| page.kind.is_maker());
+                        yt.page(by.context("nobody has a page")?).await
+                    }
                 }
-                Err(e) => {
-                    log::warn!("album {id}: {e:#}");
-                    Engine::emit(&tx, &ctx, Event::PageFailed(id));
-                }
+            };
+            let page = page.await;
+            if let Err(e) = &page {
+                log::warn!("open {link:?}: {e:#}");
             }
+            Engine::emit(&tx, &ctx, Event::Page(number, page.ok().map(Box::new)));
         });
     }
 
-    pub fn open_artist(&self, artist: ArtistCard) {
-        let (dz, tx, ctx) = (self.dz.clone(), self.tx.clone(), self.ctx.clone());
+    /// See [`Innertube::more`].
+    pub fn load_more(&self, rest: Rest, common: SavedTrack) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let yt = Innertube::new(self.http.clone());
         self.rt.spawn(async move {
-            match dz.artist_top(artist.id).await {
-                Ok(tracks) => {
-                    Engine::emit(&tx, &ctx, Event::ArtistTop { artist, tracks });
-                }
-                Err(e) => {
-                    log::warn!("artist {}: {e:#}", artist.id);
-                    Engine::emit(&tx, &ctx, Event::PageFailed(artist.id));
-                }
+            let more = yt.more(&rest, &common).await;
+            if let Err(e) = &more {
+                log::warn!("the rest of a list: {e:#}");
             }
+            Engine::emit(&tx, &ctx, Event::More(rest, more.ok()));
         });
     }
 
@@ -741,12 +897,14 @@ mod tests {
         }
     }
 
-    /// An engine whose player nobody hears, and a downloaded second of audio.
+    /// An engine whose player nobody hears, and some seconds of downloaded
+    /// audio.
     fn offline(name: &str) -> (Engine, Option<String>) {
-        let engine = Engine::new(egui::Context::default()).unwrap();
+        let nowhere = crate::http::nowhere().unwrap();
+        let engine = Engine::with(egui::Context::default(), nowhere).unwrap();
         engine.set_player_remote(PlayerRemote::silent());
         let path = std::env::temp_dir().join(format!("sonzeira-{name}.webm"));
-        std::fs::write(&path, crate::audio::test_webm(1)).unwrap();
+        std::fs::write(&path, crate::audio::test_webm(4)).unwrap();
         (engine, Some(path.to_string_lossy().into_owned()))
     }
 
@@ -754,22 +912,21 @@ mod tests {
     fn next_uses_shared_download_without_changing_radio_identity_or_order() {
         let (engine, file) = offline("next");
         let remote = engine.handle();
-        let radio: SavedTrack = crate::youtube::Recommendation {
-            video_id: "fHI8X4OXluQ".into(),
+        let radio = SavedTrack {
+            id: video_key("fHI8X4OXluQ"),
+            youtube_id: Some("fHI8X4OXluQ".into()),
             title: "Blinding Lights".into(),
             artist: "The Weeknd".into(),
-            album: String::new(),
-            duration_secs: 204,
-            cover: None,
-        }
-        .into();
+            duration: 204,
+            ..Default::default()
+        };
         let mut saved = radio.clone();
         saved.id = 42;
         saved.local_path = file;
         // A fixed queue exercises the notification's Next path with no refill
         // request. This handle predates the index update, like a sleeping UI.
-        let seed: SavedTrack = DzTrack::default().into();
-        engine.set_queue(vec![seed, radio.clone(), saved.clone()], 0, false);
+        let queue = vec![SavedTrack::default(), radio.clone(), saved.clone()];
+        engine.set_queue(queue, 0, Follow::Nothing);
         engine.set_downloads(std::slice::from_ref(&saved));
         assert!(remote.media_next());
         let receive = || engine.rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -784,20 +941,73 @@ mod tests {
     }
 
     #[test]
+    fn an_episode_goes_on_from_its_place_until_it_is_over() {
+        let (engine, file) = offline("episode");
+        let track = |id, kind| SavedTrack {
+            id,
+            kind,
+            local_path: file.clone(),
+            ..Default::default()
+        };
+        let (episode, song) = (track(1, Kind::Episode), track(2, Kind::Music));
+        let remote = engine.player_remote.lock().unwrap().clone().unwrap();
+        let handle = engine.handle();
+        let play = |tracks: &[SavedTrack], start| {
+            engine.set_queue(tracks.to_vec(), 0, Follow::Nothing);
+            engine.play(tracks[0].clone(), Duration::from_secs(start));
+        };
+        // Where the player is once it has the audio.
+        let starts = || {
+            loop {
+                match engine.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Event::Playing(..) => return remote.position().as_secs(),
+                    Event::PlaybackFailed(e) => panic!("{e:#}"),
+                    _ => {}
+                }
+            }
+        };
+        let place = || {
+            engine
+                .begun()
+                .iter()
+                .map(|b| b.position)
+                .collect::<Vec<_>>()
+        };
+        play(&[episode.clone(), song.clone()], 0);
+        assert_eq!(starts(), 0);
+        remote.seek(Duration::from_secs(2));
+        // A song does not count, and the episode is not over.
+        assert!(handle.media_next());
+        assert_eq!((starts(), place()), (0, vec![2]));
+        assert_eq!(engine.begun()[0].track.duration, 4, "as long as its audio");
+        remote.seek(Duration::from_secs(3));
+        play(&[episode.clone(), song.clone()], 0);
+        assert_eq!((starts(), place()), (2, vec![2]));
+        // The listener can also choose, and closing the app is no loss.
+        play(&[episode.clone(), song], 3);
+        assert_eq!(starts(), 3);
+        handle.keep_place();
+        assert_eq!(place(), [3]);
+        handle.track_ended();
+        assert_eq!((starts(), place()), (0, vec![]));
+        assert_eq!(engine.queue().current().unwrap().id, 2);
+        play(&[episode], 0);
+        assert_eq!(starts(), 0);
+    }
+
+    #[test]
     fn late_radio_advance_cannot_replace_a_new_selection() {
         let (engine, file) = offline("late");
-        let mut selected: SavedTrack = DzTrack {
+        let selected = SavedTrack {
             id: 42,
+            local_path: file,
             ..Default::default()
-        }
-        .into();
-        selected.local_path = file;
-        let stale: SavedTrack = DzTrack {
+        };
+        let stale = SavedTrack {
             id: 7,
             ..Default::default()
-        }
-        .into();
-        engine.set_queue(vec![selected.clone()], 0, false);
+        };
+        engine.set_queue(vec![selected.clone()], 0, Follow::Nothing);
         engine.play(selected, Duration::ZERO);
         engine.handle().start_play(stale, Duration::ZERO);
         let receive = || engine.rx.recv_timeout(Duration::from_secs(5)).unwrap();

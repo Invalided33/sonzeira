@@ -9,13 +9,16 @@ async fn main() -> anyhow::Result<()> {
         .nth(1)
         .unwrap_or_else(|| "J7p4bzqLvCw".into());
     let radio = Innertube::new(http::client()?)
-        .recommendations(&seed)
+        .following(&seed, None)
         .await?;
     println!("{} recommendations for {seed}", radio.len());
     for track in radio.iter().take(5) {
         println!(
-            "{} / {} ({} s, {})",
-            track.title, track.artist, track.duration_secs, track.video_id
+            "{} / {} ({}, {})",
+            track.title,
+            track.artist,
+            track.duration_label(),
+            track.youtube_id.as_deref().unwrap_or_default()
         );
     }
     Ok(())

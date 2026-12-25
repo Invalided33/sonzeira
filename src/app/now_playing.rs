@@ -81,6 +81,10 @@ impl NowPlaying {
         self.closed <= 0.0
     }
 
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
     pub fn open(&mut self) {
         self.open = true;
         self.show(Pane::Cover);
@@ -160,7 +164,7 @@ fn child(ui: &mut egui::Ui, rect: Rect, layout: Layout) -> egui::Ui {
     ui.new_child(UiBuilder::new().max_rect(rect).layout(layout))
 }
 
-fn gradient(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+pub(super) fn gradient(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(rect.left_top(), top);
     mesh.colored_vertex(rect.right_top(), top);
@@ -259,7 +263,9 @@ impl EsoundApp {
         };
         let transport = cut_bottom(&mut main, 72.0);
         let scrubber = cut_bottom(&mut main, 46.0);
-        let title = cut_bottom(&mut main, 58.0);
+        // The name of an episode takes more than a line.
+        let is_episode = playback.track.kind == Kind::Episode;
+        let title = cut_bottom(&mut main, if is_episode { 66.0 } else { 58.0 });
         main.max.y -= 6.0;
 
         // On a phone held sideways, the cover gets too small to be worth it.
@@ -272,7 +278,7 @@ impl EsoundApp {
         self.song_title(ui, title, playback, !cover);
         self.scrubber(ui, scrubber, playback);
         self.transport(ui, transport, playback, 66.0);
-        self.pane_switch(ui, switch, shown);
+        self.pane_switch(ui, switch, shown, playback.track.kind);
 
         let list = if wide {
             side.with_min_y(side.top() + 8.0)
@@ -415,12 +421,16 @@ impl EsoundApp {
         } else {
             (22.0, 15.0)
         };
-        let height = 1.2 * (title + artist) + 2.0;
-        text.min.y = rect.center().y - height / 2.0;
+        let (title, lines) = match track.kind {
+            Kind::Episode => (17.0, 2),
+            Kind::Music | Kind::Video => (title, 1),
+        };
         Self::metadata(
             ui,
             text,
+            Align::Min,
             RichText::new(&track.title).font(theme::bold(title)),
+            lines,
             RichText::new(&track.artist)
                 .size(artist)
                 .color(Color32::from_white_alpha(190)),
@@ -438,9 +448,21 @@ impl EsoundApp {
             rect.max.y -= 4.0;
             self.lyrics_preview(ui, preview, playback);
         }
-        let side = rect.width().min(rect.height());
+        let square = Vec2::splat(rect.width().min(rect.height()));
+        let url = playback.track.cover.as_deref();
+        let picture = self.sharp_cover(url, square * ui.pixels_per_point());
+        let picture = picture.cloned();
+        let size = match (&picture, playback.track.kind) {
+            // The stills of these are wide, and often say something up to their
+            // edges.
+            (Some(picture), Kind::Episode | Kind::Video) => {
+                let size = picture.size_vec2();
+                size * (rect.size() / size).min_elem()
+            }
+            _ => square,
+        };
         let slide = self.now_playing.slide;
-        let cover = Rect::from_center_size(rect.center() + vec2(slide, 0.0), Vec2::splat(side));
+        let cover = Rect::from_center_size(rect.center() + vec2(slide, 0.0), size);
         let mut ui = child(ui, cover, Layout::default());
         ui.multiply_opacity(1.0 - (slide.abs() / rect.width()).min(1.0));
         let shadow = egui::Shadow {
@@ -450,7 +472,10 @@ impl EsoundApp {
             color: Color32::from_black_alpha(110),
         };
         ui.painter().add(shadow.as_shape(cover, 14));
-        self.paint_cover(&ui, playback.track.cover.as_deref(), cover, 14);
+        match &picture {
+            Some(picture) => paint_picture(&ui, picture, cover, 14),
+            None => self.paint_cover(&ui, url, cover, 14),
+        }
     }
 
     /// The current line and the next one. The space is there for every song, so
@@ -493,17 +518,19 @@ impl EsoundApp {
         }
     }
 
-    /// Lyrics and queue, one tap away from the cover and from each other.
-    fn pane_switch(&mut self, ui: &mut egui::Ui, rect: Rect, shown: Pane) {
+    /// Lyrics and queue, one tap away from the cover and from each other. An
+    /// episode has notes in place of lyrics.
+    fn pane_switch(&mut self, ui: &mut egui::Ui, rect: Rect, shown: Pane, kind: Kind) {
         let gap = 12.0;
         let width = ((rect.width() - gap) / 2.0).min(200.0);
         let start = rect.center().x - width - gap / 2.0;
-        for (i, (pane, icon, label)) in [
-            (Pane::Lyrics, icons::LYRICS, "Letra"),
-            (Pane::Queue, icons::QUEUE, "A seguir"),
-        ]
-        .into_iter()
-        .enumerate()
+        let words = match kind {
+            Kind::Episode => (Pane::Lyrics, icons::NOTES, "Sobre"),
+            Kind::Music | Kind::Video => (Pane::Lyrics, icons::LYRICS, "Letra"),
+        };
+        for (i, (pane, icon, label)) in [words, (Pane::Queue, icons::QUEUE, "A seguir")]
+            .into_iter()
+            .enumerate()
         {
             let pill = Rect::from_min_size(
                 pos2(start + i as f32 * (width + gap), rect.top()),
@@ -538,12 +565,19 @@ impl EsoundApp {
 
     fn lyrics_pane(&mut self, ui: &mut egui::Ui, rect: Rect, playback: &Playback) {
         let id = playback.track.id;
+        let is_episode = playback.track.kind == Kind::Episode;
         let message = match self.now_playing.lyrics.get(&id) {
             Some(LyricsState::Ready(Lyrics::Synced(_))) => {
                 self.synced_lyrics(ui, rect, playback);
                 return;
             }
             Some(LyricsState::Ready(Lyrics::Plain(lines))) => {
+                // Notes are longer than lyrics, and nobody sings along.
+                let font = if is_episode {
+                    FontId::proportional(16.0)
+                } else {
+                    theme::bold(19.0)
+                };
                 let ui = &mut child(ui, rect, Layout::top_down(Align::Min));
                 theme::scroll_area()
                     .id_salt(("lyrics", id))
@@ -551,7 +585,7 @@ impl EsoundApp {
                     .show(ui, |ui| {
                         ui.add_space(12.0);
                         for line in lines {
-                            let line = RichText::new(line).font(theme::bold(19.0));
+                            let line = RichText::new(line).font(font.clone());
                             ui.add(egui::Label::new(line).wrap().selectable(false));
                         }
                         ui.add_space(24.0);
@@ -565,6 +599,10 @@ impl EsoundApp {
                     .paint_at(ui, spinner);
                 return;
             }
+            Some(LyricsState::Ready(Lyrics::Instrumental) | LyricsState::Missing) if is_episode => {
+                "Nada foi escrito sobre este episódio"
+            }
+            Some(LyricsState::Failed) if is_episode => "Não foi possível buscar o texto",
             Some(LyricsState::Ready(Lyrics::Instrumental)) => "Música instrumental",
             Some(LyricsState::Missing) => "Letra não encontrada",
             Some(LyricsState::Failed) => "Não foi possível buscar a letra",
@@ -573,7 +611,7 @@ impl EsoundApp {
         let middle = Rect::from_center_size(rect.center(), vec2(rect.width(), 80.0));
         let ui = &mut child(ui, middle, Layout::top_down(Align::Center));
         ui.label(RichText::new(message).font(theme::bold(18.0)));
-        if failed && Self::chip(ui, "Tentar novamente", false) {
+        if failed && Self::retry_button(ui) {
             self.now_playing.lyrics.remove(&id);
         }
     }
@@ -701,18 +739,18 @@ impl EsoundApp {
             // Start from the top again when another song plays.
             .id_salt(("queue", queue.pos))
             .auto_shrink(false)
-            .show_rows(
-                ui,
-                Self::track_row_height(true),
-                upcoming.len(),
-                |ui, range| {
-                    for i in range {
-                        if let Some(tap) = self.track_row(ui, &upcoming[i], true, Row::Queued) {
-                            tapped = Some((i, tap));
-                        }
-                    }
-                },
-            );
+            .show(ui, |ui| {
+                let place = Place {
+                    page: "",
+                    row: Row::Queued,
+                    compact: true,
+                };
+                let height = Self::row_height(true, false);
+                shelves::rows(ui, height, upcoming.len(), |ui, i| {
+                    let tap = self.track_row(ui, &upcoming[i], false, place);
+                    tapped = tap.map(|tap| (i, tap)).or(tapped.take());
+                });
+            });
         match tapped {
             Some((i, RowTap::Play)) => self.jump_to(queue.pos + 1 + i),
             Some((i, RowTap::Menu)) => self.menu = Some(upcoming[i].clone()),

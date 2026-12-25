@@ -1,8 +1,8 @@
 [package]
 name = "esound-rs"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "Music player for Android and desktop, in Rust and egui"
+description = "Music and podcast player for Android and desktop, in Rust and egui"
 license = "0BSD"
 # The app looks for updates in the releases there.
 repository = "https://github.com/Invalided33/sonzeira"

@@ -1,11 +1,12 @@
 //! Local library persistence (no account required).
 //!
 //! Favorites, user playlists and the download index live as a single JSON file
-//! in the platform config directory. Downloaded audio files live in a sibling
+//! in the platform config directory. Another one has the places in episodes,
+//! which change all the time. Downloaded audio files live in a sibling
 //! `downloads/` directory. Everything stays on
 //! the device.
 
-use crate::models::{Playlist, SavedTrack};
+use crate::models::{Card, Link, PageLink, Playlist, SavedTrack};
 use crate::tunnel::Profile;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -84,6 +85,70 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     File::open(path.parent().unwrap_or(path))?.sync_all()?;
     Ok(())
+}
+
+/// An episode that the listener has not heard to its end.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Begun {
+    pub track: SavedTrack,
+    /// Where to go on, in seconds.
+    pub position: u32,
+}
+
+/// Where the listener is in each episode, starting with the last one heard.
+/// The engine keeps them, because episodes also play while the UI sleeps.
+#[derive(Default)]
+pub(crate) struct Places {
+    begun: Arc<Vec<Begun>>,
+    file: Option<(PathBuf, Saver)>,
+}
+
+impl Places {
+    pub fn all(&self) -> Arc<Vec<Begun>> {
+        self.begun.clone()
+    }
+
+    /// Where to go on, which is the beginning of an episode that is new.
+    pub fn of(&self, id: u64) -> Duration {
+        let begun = self.begun.iter().find(|begun| begun.track.id == id);
+        Duration::from_secs(begun.map_or(0, |begun| begun.position).into())
+    }
+
+    pub fn keep(&mut self, track: &SavedTrack, position: Duration) {
+        let begun = Begun {
+            track: SavedTrack {
+                // The library knows better where the file is.
+                local_path: None,
+                ..track.clone()
+            },
+            position: position.as_secs() as u32,
+        };
+        if begun.position == 0 || self.begun.first() == Some(&begun) {
+            return;
+        }
+        let list = Arc::make_mut(&mut self.begun);
+        list.retain(|other| other.track.id != track.id);
+        list.insert(0, begun);
+        self.save();
+    }
+
+    /// This one is over.
+    pub fn forget(&mut self, id: u64) {
+        if self.begun.iter().any(|begun| begun.track.id == id) {
+            Arc::make_mut(&mut self.begun).retain(|begun| begun.track.id != id);
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let Some((path, saver)) = &self.file else {
+            return;
+        };
+        match serde_json::to_vec(&*self.begun) {
+            Ok(json) => saver.save(path.clone(), json),
+            Err(e) => log::warn!("the places in episodes cannot be saved: {e}"),
+        }
+    }
 }
 
 /// The catalog and radio use different track IDs for the same recording.
@@ -179,6 +244,9 @@ pub struct Library {
     /// track id so a visible row can look up its local file without I/O.
     #[serde(default)]
     pub downloads: Vec<SavedTrack>,
+    /// Artists, channels and podcasts, most-recent first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followed: Vec<Card>,
     /// Present while the user wants the tunnel. Holds its private key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<Profile>,
@@ -206,6 +274,23 @@ impl Library {
             self.favorites.insert(0, track.clone());
             true
         }
+    }
+
+    // ---- followed pages --------------------------------------------------
+
+    pub fn is_followed(&self, page: &PageLink) -> bool {
+        self.followed.iter().any(|card| leads_to(card, page))
+    }
+
+    /// Follow a page or stop it. Returns the new state.
+    pub fn toggle_followed(&mut self, page: &PageLink, card: impl FnOnce() -> Card) -> bool {
+        let before = self.followed.len();
+        self.followed.retain(|card| !leads_to(card, page));
+        let new = self.followed.len() == before;
+        if new {
+            self.followed.insert(0, card());
+        }
+        new
     }
 
     // ---- playlists -------------------------------------------------------
@@ -303,6 +388,11 @@ impl Library {
     }
 }
 
+/// The same page can have other names, in other languages.
+fn leads_to(card: &Card, page: &PageLink) -> bool {
+    matches!(&card.link, Link::Page(link) if link.id == page.id)
+}
+
 fn is_legacy_preview(path: &Path, dir: &Path, track: &SavedTrack) -> bool {
     // Avoid treating a short song or an imported file as a preview.
     if (1..=31).contains(&track.duration) || path != dir.join(format!("{}.mp3", track.id)) {
@@ -395,6 +485,15 @@ impl Store {
         lib
     }
 
+    /// Where the listener is in each episode.
+    pub(crate) fn places(&self) -> Places {
+        let file = self.dir().join("episodes.json");
+        Places {
+            begun: Arc::new(read(&file)),
+            file: Some((file, self.saver.clone())),
+        }
+    }
+
     pub fn save(&self, lib: &Library) {
         match serde_json::to_vec_pretty(lib) {
             Ok(json) => self.saver.save(self.config_file.clone(), json),
@@ -424,7 +523,7 @@ fn read<T: Default + serde::de::DeserializeOwned>(path: &Path) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::DzTrack;
+    use crate::models::{DzTrack, PageKind, Shape};
 
     fn song(id: u64) -> SavedTrack {
         DzTrack {
@@ -616,6 +715,62 @@ mod tests {
         // One that was not finished is none.
         std::fs::write(folder.0.join("library.new"), &whole[..9]).unwrap();
         assert_eq!(Store::at(&folder.0).load().favorites.len(), 1);
+    }
+
+    #[test]
+    fn an_episode_goes_on_where_the_listener_was() {
+        let folder = Folder::new("places");
+        let store = Store::at(&folder.0);
+        let mut places = store.places();
+        let at = Duration::from_millis;
+        // Opened by mistake, or so it seems.
+        places.keep(&song(1), at(900));
+        assert!(places.all().is_empty() && places.of(1).is_zero());
+        places.keep(&song(1), at(61_900));
+        let mut downloaded = song(2);
+        downloaded.local_path = Some("2.webm".into());
+        places.keep(&downloaded, at(5_000));
+        places.keep(&song(3), at(7_000));
+        places.keep(&downloaded, at(8_000));
+        places.forget(3);
+        drop(store);
+        let places = Store::at(&folder.0).places();
+        let all: Vec<_> = places
+            .all()
+            .iter()
+            .map(|begun| (begun.track.clone(), begun.position))
+            .collect();
+        assert_eq!(all, [(song(2), 8), (song(1), 61)]);
+        assert_eq!(places.of(1), at(61_000));
+        assert_eq!(folder.files(), ["downloads", "episodes.json"]);
+    }
+
+    #[test]
+    fn a_followed_page_is_known_by_any_name() {
+        let page = |name: &str, id: &str| PageLink {
+            kind: PageKind::Podcast,
+            name: name.into(),
+            id: id.into(),
+            params: String::new(),
+        };
+        let card = |page: &PageLink| Card {
+            title: page.name.clone(),
+            subtitle: String::new(),
+            cover: None,
+            shape: Shape::Square,
+            link: Link::Page(page.clone()),
+        };
+        let mut lib = Library::default();
+        let (news, talk) = (page("Notícias", "MPSP1"), page("Conversa", "MPSP2"));
+        for page in [&news, &talk] {
+            assert!(lib.toggle_followed(page, || card(page)));
+        }
+        let mut lib: Library = serde_json::from_slice(&serde_json::to_vec(&lib).unwrap()).unwrap();
+        assert_eq!(lib.followed, [card(&talk), card(&news)]);
+        let news = page("The news", "MPSP1");
+        assert!(lib.is_followed(&news));
+        assert!(!lib.toggle_followed(&news, || unreachable!()));
+        assert!(!lib.is_followed(&news) && lib.is_followed(&talk));
     }
 
     #[test]

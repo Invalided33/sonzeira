@@ -1,7 +1,7 @@
 //! Deezer public-API client (catalog metadata only).
 //!
-//! Search, artists, albums, charts and editorial listings. Audio never comes
-//! from Deezer.
+//! The start page has its charts and new albums from here, and a search when
+//! YouTube does not answer. Audio never comes from Deezer.
 //!
 //! Base URL: `https://api.deezer.com`
 
@@ -101,37 +101,30 @@ impl Deezer {
         Ok(val)
     }
 
-    /// Unified search: tracks + albums + artists for a query string.
+    /// Songs and albums for a query string.
     pub async fn search(&self, query: &str) -> Result<SearchResults> {
         let q = query.trim();
         if q.is_empty() {
             return Ok(SearchResults::default());
         }
-        // Three lightweight parallel calls, one for each search tab.
         let list = [("q", q), ("limit", PAGE)];
-        let (tracks, albums, artists) = tokio::join!(
+        let (tracks, albums) = tokio::join!(
             self.get_json::<DzList<DzTrack>>("/search/track", &list),
             self.get_json::<DzList<DzAlbum>>("/search/album", &list),
-            self.get_json::<DzList<DzArtist>>("/search/artist", &list),
         );
-
-        // One missing list is no reason to hide the others.
-        if albums.is_err() && artists.is_err() {
-            tracks.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-        }
-        let mut tracks: Vec<_> = tracks
-            .map(|l| l.data.into_iter().map(SavedTrack::from).collect())
-            .unwrap_or_default();
+        // One missing list is no reason to hide the other.
+        let (tracks, albums) = match (tracks, albums) {
+            (Err(e), Err(_)) => return Err(e),
+            (tracks, albums) => (tracks.unwrap_or_default(), albums.unwrap_or_default()),
+        };
+        let mut tracks: Vec<_> = tracks.data.into_iter().map(SavedTrack::from).collect();
         prefer_studio_versions(&mut tracks, q);
+        let albums: Vec<_> = albums.data.into_iter().map(Card::from).collect();
+        let albums = (!albums.is_empty()).then(|| Shelf::of_cards("", Layout::Grid, albums));
         Ok(SearchResults {
             tracks,
-            albums: albums
-                .map(|l| l.data.into_iter().map(AlbumCard::from).collect())
-                .unwrap_or_default(),
-            videos: Vec::new(),
-            artists: artists
-                .map(|l| l.data.into_iter().map(ArtistCard::from).collect())
-                .unwrap_or_default(),
+            albums: albums.into_iter().collect(),
+            ..Default::default()
         })
     }
 
@@ -151,29 +144,29 @@ impl Deezer {
     }
 
     /// Top chart albums.
-    pub async fn chart_albums(&self) -> Result<Vec<AlbumCard>> {
+    pub async fn chart_albums(&self) -> Result<Vec<Card>> {
         let chart: DzChart = self.get_json("/chart", &[("limit", "24")]).await?;
-        Ok(chart.albums.data.into_iter().map(AlbumCard::from).collect())
+        Ok(chart.albums.data.into_iter().map(Card::from).collect())
     }
 
     /// Editorial "new releases" albums, falling back to chart albums (the
     /// editorial endpoint is often empty for anonymous callers).
-    pub async fn new_releases(&self) -> Result<Vec<AlbumCard>> {
+    pub async fn new_releases(&self) -> Result<Vec<Card>> {
         let list: DzList<DzAlbum> = self
             .get_json("/editorial/0/releases", &[("limit", "24")])
             .await
             .unwrap_or_default();
         if !list.data.is_empty() {
-            return Ok(list.data.into_iter().map(AlbumCard::from).collect());
+            return Ok(list.data.into_iter().map(Card::from).collect());
         }
         // Fallback: top chart albums.
         self.chart_albums().await
     }
 
     /// Full album with its track list.
-    pub async fn album(&self, id: u64) -> Result<AlbumDetail> {
+    pub async fn album(&self, id: u64) -> Result<Page> {
         let mut a: DzAlbum = self.get_json(&format!("/album/{id}"), &[]).await?;
-        let card = AlbumCard::from(a.clone());
+        let card = Card::from(a.clone());
         let mut tracks = a.tracks.take().unwrap_or_default().data;
         // The album itself only comes with the first few.
         let count = a.nb_tracks.unwrap_or_default();
@@ -183,7 +176,7 @@ impl Deezer {
             let list: DzList<DzTrack> = list.context("the whole album")?;
             tracks = list.data;
         }
-        let tracks = tracks
+        let tracks: Vec<_> = tracks
             .into_iter()
             .map(|mut t| {
                 // Album sub-tracks omit the album block; backfill it.
@@ -200,21 +193,18 @@ impl Deezer {
                 SavedTrack::from(t)
             })
             .collect();
-        Ok(AlbumDetail {
-            card,
-            release_date: a.release_date,
-            tracks,
+        // The artist's page is on YouTube Music, which any of the songs finds.
+        let song = tracks.first().cloned();
+        let artist = song.map(|song| Link::Maker(Box::new(song)));
+        let year = a.release_date.as_deref().and_then(|date| date.get(..4));
+        Ok(Page {
+            title: card.title,
+            subtitle: year.unwrap_or_default().to_owned(),
+            picture: card.cover.map(|cover| (cover, Shape::Square)),
+            by: vec![(card.subtitle, artist)],
+            shelves: vec![Shelf::of_tracks("", tracks, Follow::Nothing)],
+            ..Default::default()
         })
-    }
-
-    /// An artist's top tracks.
-    pub async fn artist_top(&self, id: u64) -> Result<Vec<SavedTrack>> {
-        let list: DzList<DzTrack> = self
-            .get_json(&format!("/artist/{id}/top"), &[("limit", PAGE)])
-            .await?;
-        let mut tracks: Vec<_> = list.data.into_iter().map(SavedTrack::from).collect();
-        prefer_studio_versions(&mut tracks, "");
-        Ok(tracks)
     }
 }
 
@@ -295,11 +285,12 @@ mod tests {
         });
         let http = crate::http::client().unwrap();
         let dz = Deezer { http, base };
-        let tracks = dz.album(7).await.unwrap().tracks;
-        assert!(tracks.iter().map(|track| track.id).eq(1..=30));
-        assert!(tracks.iter().all(|track| track.album == "Disco"));
+        let page = dz.album(7).await.unwrap();
+        let tracks = || page.shelves[0].tracks();
+        assert!(tracks().map(|track| track.id).eq(1..=30));
+        assert!(tracks().all(|track| track.album == "Disco"));
         // Most albums need no second question.
-        assert_eq!(dz.album(8).await.unwrap().tracks.len(), 2);
+        assert_eq!(dz.album(8).await.unwrap().shelves[0].items.len(), 2);
         let expected = ["/album/7", "/album/7/tracks?limit=30", "/album/8"];
         assert_eq!(asked.await.unwrap(), expected);
     }

@@ -132,10 +132,27 @@ pub struct DzChart {
 // Normalized, self-contained models used across the app and local storage
 // ---------------------------------------------------------------------------
 
+/// What a recording is, by the word of YouTube Music.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    #[default]
+    Music,
+    /// One of a podcast.
+    Episode,
+    /// Whatever else somebody uploaded, such as a lesson.
+    Video,
+}
+
+impl Kind {
+    fn is_music(&self) -> bool {
+        *self == Self::Music
+    }
+}
+
 /// A fully self-describing track. Everything needed to show it in a list and
 /// to resolve + play its audio is captured here, so the library/playlists work
 /// offline and never need a second API round-trip.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SavedTrack {
     pub id: u64,
     pub title: String,
@@ -148,11 +165,21 @@ pub struct SavedTrack {
     /// Preserve the exact recording returned by YouTube Music radio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube_id: Option<String>,
+    /// In seconds, or 0 as long as nobody has said it.
     pub duration: u32,
     pub explicit: bool,
     /// When the audio has been downloaded, the absolute local path.
     #[serde(default)]
     pub local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Kind::is_music")]
+    pub kind: Kind,
+    /// Who made it and what it is part of, as far as they have pages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<PageLink>,
+    /// What else the service says about it where it lists it, in the
+    /// listener's language, such as how long ago it came out.
+    #[serde(skip)]
+    pub note: String,
 }
 
 impl From<DzTrack> for SavedTrack {
@@ -171,13 +198,15 @@ impl From<DzTrack> for SavedTrack {
                 .or(album.cover_big)
                 .or(album.cover)
                 .filter(|s| !s.is_empty()),
-            youtube_id: None,
             duration: t.duration,
             explicit: t.explicit_lyrics,
-            local_path: None,
+            ..Self::default()
         }
     }
 }
+
+/// Between two things that are said in one line.
+pub const DOT: &str = "  ·  ";
 
 /// A playing time, as `m:ss` or `h:mm:ss`.
 pub fn clock(seconds: u32) -> String {
@@ -202,50 +231,237 @@ impl SavedTrack {
     }
 }
 
-/// Lightweight album card.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AlbumCard {
-    pub id: u64,
-    pub title: String,
-    pub artist: String,
-    pub cover: Option<String>,
+/// The local name of a recording on YouTube. The high bit keeps it apart from
+/// the numbers that Deezer gives its songs.
+pub fn video_key(video: &str) -> u64 {
+    let hash = video.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    hash | (1 << 63)
 }
 
-impl From<DzAlbum> for AlbumCard {
-    fn from(a: DzAlbum) -> Self {
-        AlbumCard {
-            id: a.id,
-            title: a.title,
-            artist: a.artist.map(|x| x.name).unwrap_or_default(),
-            cover: a
-                .cover_medium
-                .or(a.cover_big)
-                .or(a.cover)
-                .filter(|s| !s.is_empty()),
-        }
+// ---------------------------------------------------------------------------
+// Pages: what the app shows about an artist, an album or a podcast
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PageKind {
+    Artist,
+    /// Of somebody who publishes other things than music.
+    Channel,
+    Album,
+    Playlist,
+    Podcast,
+    /// All entries of a shelf that only shows some of them.
+    List,
+}
+
+impl PageKind {
+    /// Whether something new can appear there, for those who follow it.
+    pub fn goes_on(self) -> bool {
+        self.is_maker() || self == Self::Podcast
+    }
+
+    /// Whether it is the page of somebody.
+    pub fn is_maker(self) -> bool {
+        matches!(self, Self::Artist | Self::Channel)
     }
 }
 
-/// Lightweight artist card.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArtistCard {
-    pub id: u64,
+/// A page of YouTube Music.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageLink {
+    pub kind: PageKind,
     pub name: String,
-    pub picture: Option<String>,
+    pub id: String,
+    /// Which part of the page, in the service's own terms.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub params: String,
 }
 
-impl From<DzArtist> for ArtistCard {
-    fn from(a: DzArtist) -> Self {
-        ArtistCard {
-            id: a.id,
-            name: a.name,
-            picture: a
-                .picture_medium
-                .or(a.picture_big)
-                .or(a.picture)
-                .filter(|s| !s.is_empty()),
+impl PageLink {
+    /// The playlist with the episodes of a podcast. The service names its page
+    /// after it.
+    pub fn episodes(&self) -> Option<&str> {
+        let is_podcast = self.kind == PageKind::Podcast;
+        self.id.strip_prefix("MPSP").filter(|_| is_podcast)
+    }
+}
+
+/// Where a tap leads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Link {
+    /// An album in Deezer's catalog.
+    Album(u64),
+    Page(PageLink),
+    /// Whoever made this recording.
+    Maker(Box<SavedTrack>),
+}
+
+/// How the picture of an entry is cut.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shape {
+    #[default]
+    Square,
+    /// People.
+    Round,
+    /// Stills of a video.
+    Wide,
+}
+
+/// An entry that opens a page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    pub title: String,
+    pub subtitle: String,
+    pub cover: Option<String>,
+    pub shape: Shape,
+    pub link: Link,
+}
+
+impl From<DzAlbum> for Card {
+    fn from(a: DzAlbum) -> Self {
+        let cover = a.cover_medium.or(a.cover_big).or(a.cover);
+        Card {
+            link: Link::Album(a.id),
+            title: a.title,
+            subtitle: a.artist.map(|artist| artist.name).unwrap_or_default(),
+            cover: cover.filter(|link| !link.is_empty()),
+            shape: Shape::Square,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Track(SavedTrack, Shape),
+    Card(Card),
+}
+
+impl Item {
+    pub fn shape(&self) -> Shape {
+        match self {
+            Self::Track(_, shape) => *shape,
+            Self::Card(card) => card.shape,
+        }
+    }
+
+    pub fn into_track(self) -> Option<SavedTrack> {
+        match self {
+            Self::Track(track, _) => Some(track),
+            Self::Card(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Layout {
+    /// One below the other.
+    #[default]
+    Rows,
+    /// Cards beside each other, as many as there are.
+    Sideways,
+    /// Rows, so many below each other and the next ones beside them.
+    Columns(usize),
+    /// Cards that fill the width of the screen, line by line.
+    Grid,
+}
+
+/// Where a list goes on that did not come as a whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rest {
+    pub service: &'static str,
+    pub token: String,
+}
+
+/// What plays after the last track that is known.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Follow {
+    #[default]
+    Nothing,
+    /// The rest of this playlist.
+    List(String),
+    /// The rest of a page, in the order that the listener sees. The playlist of
+    /// a podcast often has another one.
+    Page {
+        rest: Rest,
+        /// What the page says about all of its tracks.
+        common: Box<SavedTrack>,
+    },
+    /// Others that go with it. A list that has this only offers a choice, so
+    /// the tracks below the chosen one do not follow.
+    Radio,
+}
+
+impl Follow {
+    /// More of the page is known now, and it goes on there.
+    pub fn advance(&mut self, next: Option<Rest>) {
+        if let Self::Page { rest, .. } = self {
+            match next {
+                Some(next) => *rest = next,
+                None => *self = Self::Nothing,
+            }
+        }
+    }
+}
+
+/// Entries that belong together.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Shelf {
+    pub title: String,
+    pub layout: Layout,
+    pub items: Vec<Item>,
+    /// All of them, where these are only some.
+    pub more: Option<PageLink>,
+    pub rest: Option<Rest>,
+    pub follow: Follow,
+}
+
+impl Shelf {
+    pub fn of_tracks(title: &str, tracks: Vec<SavedTrack>, follow: Follow) -> Self {
+        let item = |track| Item::Track(track, Shape::Square);
+        Self {
+            title: title.into(),
+            items: tracks.into_iter().map(item).collect(),
+            follow,
+            ..Self::default()
+        }
+    }
+
+    pub fn of_cards(title: &str, layout: Layout, cards: Vec<Card>) -> Self {
+        Self {
+            title: title.into(),
+            layout,
+            items: cards.into_iter().map(Item::Card).collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn tracks(&self) -> impl Iterator<Item = &SavedTrack> {
+        self.items.iter().filter_map(|item| match item {
+            Item::Track(track, _) => Some(track),
+            Item::Card(_) => None,
+        })
+    }
+}
+
+/// An artist, an album, a podcast or anything else that is made of shelves.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Page {
+    /// Without one, the page is only a list.
+    pub link: Option<PageLink>,
+    pub title: String,
+    /// Such as the year of an album or the audience of an artist.
+    pub subtitle: String,
+    pub about: String,
+    pub picture: Option<(String, Shape)>,
+    /// A small one for lists, if the large one has another shape.
+    pub icon: Option<String>,
+    /// Who made it, word by word. Names can have pages.
+    pub by: Vec<(String, Option<Link>)>,
+    pub shelves: Vec<Shelf>,
+    /// What all tracks of the page have in common. Their rows leave it out.
+    pub common: SavedTrack,
 }
 
 /// A user playlist stored locally (no account required).
@@ -256,27 +472,46 @@ pub struct Playlist {
     pub tracks: Vec<SavedTrack>,
 }
 
-/// Aggregated results of a search.
+/// What a search has found, by the tabs that show it.
 #[derive(Debug, Clone, Default)]
 pub struct SearchResults {
     pub tracks: Vec<SavedTrack>,
     /// What YouTube has for the query besides music.
     pub videos: Vec<SavedTrack>,
-    pub albums: Vec<AlbumCard>,
-    pub artists: Vec<ArtistCard>,
+    pub artists: Vec<Shelf>,
+    pub albums: Vec<Shelf>,
+    pub podcasts: Vec<Shelf>,
 }
 
-/// Album detail (header + track list).
-#[derive(Debug, Clone)]
-pub struct AlbumDetail {
-    pub card: AlbumCard,
-    pub release_date: Option<String>,
-    pub tracks: Vec<SavedTrack>,
+/// How long an episode goes on, in seconds. The service also only counts whole
+/// minutes when it says how long all of it is.
+pub fn time_left(seconds: u32) -> String {
+    let minutes = (seconds / 60).max(1);
+    match (minutes / 60, minutes % 60) {
+        (0, 1) => "resta 1 min".into(),
+        (0, minutes) => format!("restam {minutes} min"),
+        (hours, 0) => format!("restam {hours} h"),
+        (hours, minutes) => format!("restam {hours} h {minutes} min"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rest_of_an_episode_is_told_in_minutes() {
+        for (seconds, label) in [
+            (5, "resta 1 min"),
+            (119, "resta 1 min"),
+            (120, "restam 2 min"),
+            (3659, "restam 1 h"),
+            (3660, "restam 1 h 1 min"),
+            (8000, "restam 2 h 13 min"),
+        ] {
+            assert_eq!(time_left(seconds), label);
+        }
+    }
 
     #[test]
     fn long_recordings_count_their_hours() {

@@ -1,7 +1,8 @@
 //! Minimal YouTube InnerTube (`youtubei/v1`) client.
 //!
 //! Finds recordings (search), says what they are (queue), suggests more of them
-//! (next) and extracts a direct audio stream (player), without an account.
+//! (next), reads the pages of artists, albums and podcasts (browse) and extracts
+//! a direct audio stream (player), without an account.
 //!
 //! Search results and radio songs name their video. A track from the Deezer
 //! catalog does not, and gets one as follows:
@@ -11,7 +12,10 @@
 //! 3. Check once per anonymous session that the CDN serves whole files to it.
 //! 4. Report missing formats or service restrictions without loading video.
 
+mod page;
+
 use crate::http3::{self, Http3, Reply};
+use crate::models::{Item, Kind, Page, PageKind, PageLink, Rest, SavedTrack, Shelf, video_key};
 use anyhow::{Context, Result, bail};
 use icu_normalizer::properties::{CanonicalDecompositionBorrowed, Decomposed};
 use reqwest::{StatusCode, header};
@@ -62,7 +66,8 @@ macro_rules! queue_song {
     () => {
         concat!(
             "playlistPanelVideoRenderer(title/runs/text,shortBylineText/runs/text,",
-            "longBylineText/runs(text,navigationEndpoint/browseEndpoint/browseId),",
+            "longBylineText/runs(text,navigationEndpoint/browseEndpoint(browseId,",
+            "browseEndpointContextSupportedConfigs)),",
             "thumbnail/thumbnails(url,width),",
             "lengthText/runs/text,videoId,selected,navigationEndpoint/watchEndpoint/",
             "watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType)"
@@ -90,27 +95,39 @@ const DESCRIBE_FIELDS: &str = concat!(
     ")"
 );
 
-/// How YouTube Music marks a released song, a music video, and what else the
-/// artist or label published, such as a whole concert. The rest are uploads by
-/// others, including lessons, reactions and karaoke, and podcasts.
-const MUSIC_TYPES: [&str; 3] = [
-    "MUSIC_VIDEO_TYPE_ATV",
-    "MUSIC_VIDEO_TYPE_OMV",
-    "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC",
-];
+/// A page has everything in it that the website shows, and says a lot more. It
+/// refuses to leave that out by naming all fields.
+const PAGE_FIELDS: &str = concat!(
+    "contents,header,microformat/microformatDataRenderer/thumbnail,",
+    "continuationContents,onResponseReceivedActions"
+);
 
-/// A recording selected by YouTube Music, in the service's queue order.
-/// Use this video ID directly, without searching the catalog again by title.
-#[derive(Debug, Clone)]
-pub struct Recommendation {
-    pub video_id: String,
-    pub title: String,
-    pub artist: String,
-    /// Empty for videos.
-    pub album: String,
-    pub duration_secs: u32,
-    pub cover: Option<String>,
+/// What the app shows of an entry that a search has found.
+macro_rules! found {
+    () => {
+        concat!(
+            "(title,continuations,contents/musicResponsiveListItemRenderer(",
+            "flexColumns,fixedColumns,playlistItemData,badges,thumbnail,",
+            "navigationEndpoint,musicItemRendererDisplayPolicy))"
+        )
+    };
 }
+
+const LIST_FIELDS: &str = concat!(
+    "contents/tabbedSearchResultsRenderer/tabs/tabRenderer/content/sectionListRenderer/",
+    "contents/musicShelfRenderer",
+    found!(),
+    ",continuationContents/musicShelfContinuation",
+    found!()
+);
+
+/// Of the page of all podcasts, only the names and pictures of the shows. The
+/// app asks for them every time it starts, and they are a small part of it.
+const SHOWS_FIELDS: &str = concat!(
+    "contents/singleColumnBrowseResultsRenderer/tabs/tabRenderer/content/",
+    "sectionListRenderer/contents/musicCarouselShelfRenderer(header,contents/",
+    "musicTwoRowItemRenderer(title,subtitle,navigationEndpoint,thumbnailRenderer))"
+);
 
 /// In English, the names of generated channels are known.
 const ENGLISH: &str = "en";
@@ -129,6 +146,10 @@ fn language() -> String {
 pub enum SearchKind {
     Songs,
     Videos,
+    Artists,
+    Albums,
+    Podcasts,
+    Episodes,
 }
 
 /// The whole answer also describes every video format and the page's ads.
@@ -267,13 +288,17 @@ impl Innertube {
         })
     }
 
-    /// Anonymous, song-seeded radio. The server may vary its choices on
-    /// every call. A missing queue is an error, never a title-search fallback.
-    pub async fn recommendations(&self, video_id: &str) -> Result<Vec<Recommendation>> {
-        anyhow::ensure!(valid_video_id(video_id), "invalid YouTube Music seed");
+    /// What the service plays after a video: the rest of a playlist, or
+    /// without one the radio of a song. A radio varies on every call. Nothing
+    /// after the end of a playlist is an answer, but without a queue the call
+    /// has failed. It never falls back to a search by title.
+    pub async fn following(&self, video: &str, playlist: Option<&str>) -> Result<Vec<SavedTrack>> {
+        anyhow::ensure!(valid_video_id(video), "invalid YouTube Music seed");
+        let radio = format!("RDAMVM{video}");
+        let playlist = playlist.unwrap_or(&radio);
         let body = json!({
-            "videoId": video_id,
-            "playlistId": format!("RDAMVM{video_id}"),
+            "videoId": video,
+            "playlistId": playlist,
             "isAudioOnly": true,
             "enablePersistentPlaylistPanel": true,
             "tunerSettingValue": "AUTOMIX_SETTING_NORMAL"
@@ -281,14 +306,8 @@ impl Innertube {
         let response = self
             .ask(&MUSIC, "next", QUEUE_FIELDS, &language(), body)
             .await?;
-        let tracks = parse_recommendations(&response, video_id)?;
-        log::info!(
-            "YouTube Music radio {video_id}: {} recommendations, next '{}' by '{}' ({})",
-            tracks.len(),
-            tracks[0].title,
-            tracks[0].artist,
-            tracks[0].video_id
-        );
+        let tracks = parse_following(&response, video)?;
+        log::info!("{} tracks after {video} in {playlist}", tracks.len());
         Ok(tracks)
     }
 
@@ -335,9 +354,8 @@ impl Innertube {
             .collect())
     }
 
-    /// The names of videos, in their order, and whether YouTube Music lists
-    /// them as music. Leaves out what cannot be played there.
-    pub async fn describe(&self, ids: &[String]) -> Result<Vec<(bool, Recommendation)>> {
+    /// What videos are, in their order. Leaves out those that cannot be played.
+    pub async fn describe(&self, ids: &[String]) -> Result<Vec<SavedTrack>> {
         let body = json!({ "videoIds": ids });
         let response = self
             .ask(
@@ -351,10 +369,83 @@ impl Innertube {
         Ok(parse_descriptions(&response))
     }
 
+    // ---- pages -----------------------------------------------------------
+
+    pub async fn page(&self, link: &PageLink) -> Result<Page> {
+        let mut body = json!({ "browseId": link.id });
+        if !link.params.is_empty() {
+            body["params"] = link.params.as_str().into();
+        }
+        let answer = self
+            .ask(&MUSIC, "browse", PAGE_FIELDS, &language(), body)
+            .await?;
+        page::page(&answer, link).with_context(|| format!("nothing on the page {}", link.id))
+    }
+
+    /// More entries of a list, and where it goes on after them. `common` is
+    /// what the page of the list says about all of them.
+    pub async fn more(
+        &self,
+        rest: &Rest,
+        common: &SavedTrack,
+    ) -> Result<(Vec<Item>, Option<Rest>)> {
+        let fields = match rest.service {
+            "search" => LIST_FIELDS,
+            _ => PAGE_FIELDS,
+        };
+        let body = json!({ "continuation": rest.token });
+        let answer = self
+            .ask(&MUSIC, rest.service, fields, &language(), body)
+            .await?;
+        Ok(page::more(&answer, common, rest.service))
+    }
+
+    /// The artists, albums, podcasts or episodes for a query.
+    pub async fn list(&self, query: &str, kind: SearchKind) -> Result<Vec<Shelf>> {
+        let answer = self.search(query, kind, &language()).await?;
+        Ok(page::found(&answer))
+    }
+
+    /// The podcasts that many listen to where the listener is. The page behind
+    /// them has more, by subject.
+    pub async fn shows(&self) -> Result<Shelf> {
+        let link = PageLink {
+            kind: PageKind::List,
+            name: "Podcasts".into(),
+            id: "FEmusic_non_music_audio".into(),
+            params: String::new(),
+        };
+        let body = json!({ "browseId": link.id });
+        let answer = self
+            .ask(&MUSIC, "browse", SHOWS_FIELDS, &language(), body)
+            .await?;
+        let page = page::page(&answer, &link);
+        let shelf = page.and_then(|page| page.shelves.into_iter().next());
+        Ok(Shelf {
+            title: link.name.clone(),
+            more: Some(link),
+            ..shelf.context("YouTube Music lists no podcasts")?
+        })
+    }
+
+    /// What its makers have written about an episode.
+    pub async fn about(&self, video: &str) -> Result<Option<String>> {
+        let body = json!({ "browseId": format!("MPED{video}") });
+        let answer = self
+            .ask(&MUSIC, "browse", "contents", &language(), body)
+            .await?;
+        Ok(page::about(&answer))
+    }
+
     async fn search(&self, query: &str, kind: SearchKind, language: &str) -> Result<Value> {
+        // Which tab of the results it is, the way that the websites ask for it.
         let (site, filter, fields) = match kind {
             SearchKind::Songs => (&MUSIC, "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D", MUSIC_FIELDS),
             SearchKind::Videos => (&WEB, "EgIQAQ%3D%3D", VIDEO_FIELDS),
+            SearchKind::Artists => (&MUSIC, "EgWKAQIgAWoSEAUQDhADEAkQChAEEBAQFRAR", LIST_FIELDS),
+            SearchKind::Albums => (&MUSIC, "EgWKAQIYAWoSEAUQDhADEAkQChAEEBAQFRAR", LIST_FIELDS),
+            SearchKind::Podcasts => (&MUSIC, "EgWKAQJQAWoOEBEQEBADEAQQChAJEBU%3D", LIST_FIELDS),
+            SearchKind::Episodes => (&MUSIC, "EgWKAQJIAWoOEBEQEBADEAQQChAJEBU%3D", LIST_FIELDS),
         };
         let body = json!({"query": query, "params": filter});
         self.ask(site, "search", fields, language, body).await
@@ -659,7 +750,7 @@ fn queue_video(item: &Value) -> Option<&Value> {
     })
 }
 
-fn parse_recommendations(response: &Value, seed: &str) -> Result<Vec<Recommendation>> {
+fn parse_following(response: &Value, seed: &str) -> Result<Vec<SavedTrack>> {
     let items = response.pointer(concat!(
         "/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/",
         "watchNextTabbedResultsRenderer/tabs"
@@ -669,10 +760,10 @@ fn parse_recommendations(response: &Value, seed: &str) -> Result<Vec<Recommendat
         tab.pointer("/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents")
             .and_then(Value::as_array)
     }))
-    .context("YouTube Music returned no radio queue")?;
+    .context("YouTube Music returned no queue")?;
 
     // If the service supplied history, only the items after the selected
-    // entry are recommendations. The selected cut can differ from the seed.
+    // entry follow. The selected cut can differ from the seed.
     let start = items
         .iter()
         .position(|item| {
@@ -682,79 +773,59 @@ fn parse_recommendations(response: &Value, seed: &str) -> Result<Vec<Recommendat
                 == Some(true)
         })
         .map_or(0, |index| index + 1);
-    let mut seen = std::collections::HashSet::from([seed.to_owned()]);
-    let tracks: Vec<_> = items[start..]
-        .iter()
-        .filter_map(queue_video)
+    let mut seen = std::collections::HashSet::from([video_key(seed)]);
+    let tracks = items[start..].iter().filter_map(queue_video);
+    Ok(tracks
         .filter_map(queue_song)
-        .filter(|song| seen.insert(song.video_id.clone()))
-        .collect();
-    anyhow::ensure!(
-        !tracks.is_empty(),
-        "YouTube Music returned no upcoming songs"
-    );
-    Ok(tracks)
+        .filter(|track| seen.insert(track.id))
+        .collect())
 }
 
-fn parse_descriptions(response: &Value) -> Vec<(bool, Recommendation)> {
+fn parse_descriptions(response: &Value) -> Vec<SavedTrack> {
     let items = response.get("queueDatas").and_then(Value::as_array);
+    let items = items.into_iter().flatten();
     items
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let video = queue_video(item.get("content")?)?;
-            let kind = video
-                .pointer(concat!(
-                    "/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/",
-                    "watchEndpointMusicConfig/musicVideoType"
-                ))
-                .and_then(Value::as_str);
-            let is_music = kind.is_some_and(|kind| MUSIC_TYPES.contains(&kind));
-            Some((is_music, queue_song(video)?))
-        })
+        .filter_map(|item| queue_song(queue_video(item.get("content")?)?))
         .collect()
 }
 
-fn queue_song(r: &Value) -> Option<Recommendation> {
+/// Of several sizes, one that is right for a list. See
+/// [`sharper`](crate::cover::sharper) for others.
+fn artwork(images: &Value) -> Option<String> {
+    let images = images.as_array()?.iter().filter_map(|image| {
+        let url = image.get("url")?.as_str()?;
+        let width = image.get("width").and_then(Value::as_u64).unwrap_or(0);
+        url.starts_with("https://").then_some((url, width))
+    });
+    let best = images.min_by_key(|(_, width)| width.abs_diff(300))?;
+    Some(best.0.to_owned())
+}
+
+fn queue_song(r: &Value) -> Option<SavedTrack> {
     let id = r.get("videoId")?.as_str().filter(|id| valid_video_id(id))?;
     let title = text_of(r.get("title")?)?;
     let artist = text_of(r.get("shortBylineText")?)?;
-    let duration_secs = parse_length(&text_of(r.get("lengthText")?)?)?;
-    if title.trim().is_empty() || artist.trim().is_empty() || duration_secs == 0 {
+    let duration = parse_length(&text_of(r.get("lengthText")?)?)?;
+    if title.trim().is_empty() || artist.trim().is_empty() || duration == 0 {
         return None;
     }
-    let cover = r
-        .pointer("/thumbnail/thumbnails")
-        .and_then(Value::as_array)
-        .and_then(|images| {
-            images
-                .iter()
-                .filter_map(|image| {
-                    let url = image.get("url")?.as_str()?;
-                    let width = image.get("width").and_then(Value::as_u64).unwrap_or(0);
-                    url.starts_with("https://").then_some((url, width))
-                })
-                .min_by_key(|(_, width)| width.abs_diff(300))
-        })
-        .map(|(url, _)| url.to_owned());
-    // Songs say "Artist • Album • Year", with a link to the page of the album.
+    // Songs say "Artist • Album • Year", with links to the pages of both.
     // Videos say "Artist • 34 mi de visualizações • 104 mil marcações".
-    let is_album = |run: &&Value| {
-        run.pointer("/navigationEndpoint/browseEndpoint/browseId")
-            .and_then(Value::as_str)
-            .is_some_and(|page| page.starts_with("MPREb_"))
-    };
     let byline = r.pointer("/longBylineText/runs").and_then(Value::as_array);
-    let album = byline
-        .and_then(|runs| runs.iter().find(is_album)?.get("text")?.as_str())
-        .unwrap_or_default();
-    Some(Recommendation {
-        video_id: id.to_owned(),
+    let byline = page::parts(byline.map_or(&[], Vec::as_slice));
+    let is_album = |part: &&page::Part| part.pages.iter().any(|p| p.kind == PageKind::Album);
+    let album = byline.iter().find(is_album);
+    Some(SavedTrack {
+        id: video_key(id),
+        youtube_id: Some(id.to_owned()),
         title: title.into_owned(),
         artist: artist.into_owned(),
-        album: album.to_owned(),
-        duration_secs,
-        cover,
+        album: album.map(|part| part.text.clone()).unwrap_or_default(),
+        cover: r.pointer("/thumbnail/thumbnails").and_then(artwork),
+        duration,
+        kind: page::kind(r.get("navigationEndpoint")).unwrap_or(Kind::Video),
+        pages: byline.into_iter().flat_map(|part| part.pages).collect(),
+        ..Default::default()
     })
 }
 
@@ -822,16 +893,12 @@ fn collect_candidates(root: &Value, kind: SearchKind) -> Vec<Candidate<'_>> {
     fn walk<'a>(v: &'a Value, kind: SearchKind, out: &mut Vec<Candidate<'a>>) {
         match v {
             Value::Object(map) => {
-                let key = match kind {
-                    SearchKind::Songs => "musicResponsiveListItemRenderer",
-                    SearchKind::Videos => "videoRenderer",
+                let (key, candidate): (_, fn(&'a Value) -> _) = match kind {
+                    SearchKind::Videos => ("videoRenderer", video_candidate),
+                    _ => ("musicResponsiveListItemRenderer", song_candidate),
                 };
                 if let Some(r) = map.get(key) {
-                    let candidate = match kind {
-                        SearchKind::Songs => song_candidate(r),
-                        SearchKind::Videos => video_candidate(r),
-                    };
-                    out.extend(candidate);
+                    out.extend(candidate(r));
                 } else {
                     for child in map.values() {
                         walk(child, kind, out);
@@ -1285,12 +1352,12 @@ mod tests {
             json!({"playlistPanelVideoRenderer": {"videoId": "XfEMj-z3TtA"}}),
             radio_song("XfEMj-z3TtA", "STAY", false),
         ]);
-        let tracks = parse_recommendations(&response, seed).unwrap();
+        let tracks = parse_following(&response, seed).unwrap();
         assert_eq!(tracks.len(), 2);
-        assert_eq!(tracks[0].video_id, "3_g2un5M350");
+        assert_eq!(tracks[0].youtube_id.as_deref(), Some("3_g2un5M350"));
         assert_eq!(tracks[0].title, "Starboy");
         assert_eq!(tracks[0].artist, "Artist A & B");
-        assert_eq!(tracks[0].duration_secs, 189);
+        assert_eq!(tracks[0].duration, 189);
         assert_eq!(tracks[0].cover.as_deref(), Some("https://art.test/medium"));
         assert_eq!(tracks[1].title, "STAY");
     }
@@ -1299,11 +1366,12 @@ mod tests {
     fn radio_unavailable_never_falls_back_to_search_results() {
         let seed = "J7p4bzqLvCw";
         let unrelated = json!({"contents": [radio_song("3_g2un5M350", "Not a queue", false)]});
-        assert!(parse_recommendations(&unrelated, seed).is_err());
-        let empty = radio_panel(vec![radio_song(seed, "Blinding Lights", false)]);
-        assert!(parse_recommendations(&empty, seed).is_err());
+        assert!(parse_following(&unrelated, seed).is_err());
         let denied = json!({"playabilityStatus": {"status":"LOGIN_REQUIRED"}});
-        assert!(parse_recommendations(&denied, seed).is_err());
+        assert!(parse_following(&denied, seed).is_err());
+        // The last song of a playlist has nothing after it.
+        let last = radio_panel(vec![radio_song(seed, "Blinding Lights", true)]);
+        assert!(parse_following(&last, seed).unwrap().is_empty());
     }
 
     fn song(id: &str, artist: &str, title: &str, album: &str, duration: &str) -> Value {
@@ -1330,10 +1398,19 @@ mod tests {
     #[test]
     fn youtube_music_says_which_videos_are_music() {
         // Each part of a line can link to a page. Its name depends on the
-        // language, but not its id.
+        // language, but not what it is.
         let byline = |parts: &[(&str, &str)]| -> Value {
             let part = |(text, page): &(&str, &str)| {
-                let link = json!({"browseEndpoint": {"browseId": page}});
+                if page.is_empty() {
+                    return json!({ "text": text });
+                }
+                let kind = json!({"pageType": format!("MUSIC_PAGE_TYPE_{page}")});
+                let link = json!({"browseEndpoint": {
+                    "browseId": format!("id of {text}"),
+                    "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": kind
+                    }
+                }});
                 json!({"text": text, "navigationEndpoint": link})
             };
             parts.iter().map(part).collect()
@@ -1355,14 +1432,10 @@ mod tests {
             }
             json!({"content": {"playlistPanelVideoRenderer": video}})
         };
-        let artist = ("Príncipe", "UCprincipe");
-        let views = &byline(&[artist, (" • 34 mi de visualizações", "")]);
-        let song = &byline(&[
-            artist,
-            (" • ", ""),
-            ("Londres", "MPREb_1"),
-            (" • 2019年", ""),
-        ]);
+        let artist = ("Príncipe", "ARTIST");
+        let dot = (" • ", "");
+        let views = &byline(&[artist, dot, ("34 mi de visualizações", "")]);
+        let song = &byline(&[artist, dot, ("Londres", "ALBUM"), dot, ("2019年", "")]);
         let mut blocked = item("lessonlesso", Some("UGC"), views);
         blocked["content"]["playlistPanelVideoRenderer"]["title"] = json!({});
         let found = parse_descriptions(&json!({"queueDatas": [
@@ -1374,11 +1447,18 @@ mod tests {
             item("unknownunkn", None, views),
             blocked
         ]}));
-        let music: Vec<_> = found.iter().map(|(is_music, _)| *is_music).collect();
-        assert_eq!(music, [true, true, true, false, false, false]);
-        assert_eq!(found[0].1.album, "");
-        assert_eq!(found[1].1.album, "Londres");
-        assert_eq!(found[0].1.duration_secs, 242);
+        let kinds: Vec<_> = found.iter().map(|track| track.kind).collect();
+        use Kind::{Episode, Music, Video};
+        assert_eq!(kinds, [Music, Music, Music, Video, Episode, Video]);
+        assert_eq!(found[0].album, "");
+        assert_eq!(found[1].album, "Londres");
+        assert_eq!(found[0].duration, 242);
+        let pages = found[1].pages.iter();
+        let pages: Vec<_> = pages.map(|page| (page.kind, &*page.name)).collect();
+        assert_eq!(
+            pages,
+            [(PageKind::Artist, "Príncipe"), (PageKind::Album, "Londres")]
+        );
     }
 
     #[test]

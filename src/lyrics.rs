@@ -1,8 +1,9 @@
 //! Lyrics from LRCLIB, a free database that needs no account. Most songs
-//! come with the moment each line is sung.
+//! come with the moment each line is sung. For an episode of a podcast, what
+//! its makers have written about it takes their place.
 
-use crate::models::SavedTrack;
-use crate::youtube::{normalize, phrase};
+use crate::models::{Kind, SavedTrack};
+use crate::youtube::{Innertube, normalize, phrase};
 use anyhow::{Context, Result};
 use reqwest::{RequestBuilder, Response, StatusCode, header};
 use serde::Deserialize;
@@ -40,12 +41,7 @@ impl Lyrics {
     pub fn parse(text: &str) -> Self {
         let mut lines: Vec<_> = text.lines().filter_map(timed_line).collect();
         if lines.is_empty() {
-            let text = text.trim();
-            return if text.is_empty() {
-                Self::Instrumental
-            } else {
-                Self::Plain(text.lines().map(|line| line.trim().to_owned()).collect())
-            };
+            return Self::plain(text);
         }
         lines.sort_by_key(|line| line.start);
         let starts: Vec<_> = lines.iter().map(|line| line.start).collect();
@@ -55,6 +51,15 @@ impl Lyrics {
             !line.text.is_empty() || next.is_some_and(|next| *next - line.start >= BREAK)
         });
         Self::Synced(lines)
+    }
+
+    fn plain(text: &str) -> Self {
+        let text = text.trim();
+        if text.is_empty() {
+            Self::Instrumental
+        } else {
+            Self::Plain(text.lines().map(|line| line.trim().to_owned()).collect())
+        }
     }
 }
 
@@ -86,12 +91,21 @@ pub async fn load(http: &reqwest::Client, track: &SavedTrack) -> Result<Option<L
         .map(Path::new)
         .filter(|audio| audio.is_file())
         .map(|audio| audio.with_extension("lrc"));
+    // Notes can have times in them as well, which stand for something else.
+    let read = match track.kind {
+        Kind::Episode => Lyrics::plain,
+        Kind::Music | Kind::Video => Lyrics::parse,
+    };
     if let Some(file) = &file
         && let Ok(text) = tokio::fs::read_to_string(file).await
     {
-        return Ok(Some(Lyrics::parse(&text)));
+        return Ok(Some(read(&text)));
     }
-    let Some(text) = fetch(http, track).await? else {
+    let text = match (track.kind, &track.youtube_id) {
+        (Kind::Episode, Some(video)) => Innertube::new(http.clone()).about(video).await?,
+        _ => fetch(http, track).await?,
+    };
+    let Some(text) = text else {
         return Ok(None);
     };
     if let Some(file) = &file
@@ -99,7 +113,7 @@ pub async fn load(http: &reqwest::Client, track: &SavedTrack) -> Result<Option<L
     {
         log::warn!("keep lyrics in {}: {e}", file.display());
     }
-    Ok(Some(Lyrics::parse(&text)))
+    Ok(Some(read(&text)))
 }
 
 #[derive(Debug, Default, Deserialize)]

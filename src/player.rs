@@ -111,6 +111,7 @@ struct Shared {
 pub(crate) struct PreparedSource {
     pcm: Pcm,
     buffer: GrowingBuffer,
+    start: Duration,
     total: Option<Duration>,
 }
 
@@ -224,25 +225,32 @@ impl PlayerRemote {
         }
     }
 
-    /// Opening a demuxer may block. Keep it outside the engine's short
-    /// publication lock so transport commands can supersede this request.
+    /// Open a track to play from `start`. This waits until the audio there has
+    /// been downloaded, so keep it outside the engine's short publication lock.
+    /// Transport commands can then supersede this request.
     pub(crate) fn prepare_source(
         track: &SavedTrack,
         buffer: GrowingBuffer,
+        start: Duration,
     ) -> Result<PreparedSource> {
-        let audio = Audio::open_at(buffer.reader(), Duration::ZERO, output::rate)?;
+        let audio = Audio::open_at(buffer.reader(), start, output::rate)?;
         // Not every file tells its length.
         let catalog = Duration::from_secs(track.duration.into());
         let total = audio.duration().or((!catalog.is_zero()).then_some(catalog));
         let pcm = decode(audio)?;
-        Ok(PreparedSource { pcm, buffer, total })
+        Ok(PreparedSource {
+            pcm,
+            buffer,
+            start,
+            total,
+        })
     }
 
     pub(crate) fn install_source(&self, source: PreparedSource) -> Option<Duration> {
         let mut s = self.shared.lock().unwrap();
         s.version = s.version.wrapping_add(1);
         s.buffer = Some(source.buffer);
-        s.move_to(Duration::ZERO, Some(source.pcm));
+        s.move_to(source.start, Some(source.pcm));
         s.focus.request(media_session::request_audio_focus);
         let _ = self.output.send(Command::Sync);
         source.total
@@ -545,10 +553,14 @@ mod tests {
 
     /// A player that already plays this file at full volume.
     fn play(file: &[u8]) -> PlayerRemote {
+        play_from(file, Duration::ZERO)
+    }
+
+    fn play_from(file: &[u8], start: Duration) -> PlayerRemote {
         let remote = PlayerRemote::silent();
-        let track = crate::models::DzTrack::default().into();
         let buffer = GrowingBuffer::from_vec(file.to_vec());
-        remote.install_source(PlayerRemote::prepare_source(&track, buffer).unwrap());
+        let source = PlayerRemote::prepare_source(&SavedTrack::default(), buffer, start);
+        remote.install_source(source.unwrap());
         let mut s = remote.shared.lock().unwrap();
         (s.volume, s.last_volume) = (1.0, 1.0);
         drop(s);
@@ -635,6 +647,17 @@ mod tests {
         assert!(remote.is_paused());
         remote.resume();
         assert!(difference(&hear(&remote, 4800), &all[RATE as usize..]) < 0.02);
+    }
+
+    #[test]
+    fn a_track_can_start_in_the_middle() {
+        let file = test_webm(4);
+        let all = rest(&mut Audio::open(GrowingBuffer::from_vec(file.clone()).reader()).unwrap());
+        let remote = play_from(&file, Duration::from_secs(2));
+        assert_eq!(remote.position(), Duration::from_secs(2));
+        let heard = hear(&remote, 4800);
+        assert!(difference(&heard, &all[2 * RATE as usize..]) < 0.02);
+        assert_eq!(remote.position(), Duration::from_millis(2100));
     }
 
     #[test]

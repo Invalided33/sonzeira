@@ -1,16 +1,56 @@
 //! End-to-end smoke test of the music data layer (no GUI).
 //!
 //! Run with: `cargo run --example smoke`
-//! Exercises the real services used by the app: chart, search and album
-//! detail. Streaming availability is tested separately in youtube.rs.
+//! Exercises the real services used by the app: the start page, search, and the
+//! pages of an album, an artist and a podcast. Streaming availability is tested
+//! separately in youtube.rs.
 //!
 //! `cargo run --example smoke -- "amor a 3"` prints what the app lists for a
 //! search, with the album of released songs and the id of each video.
 
 use esound_rs::deezer::Deezer;
+use esound_rs::models::{Item, Link, Shelf};
 use esound_rs::search::search;
 use esound_rs::youtube::Innertube;
 use std::time::Instant;
+
+fn list(shelves: &[Shelf]) {
+    for shelf in shelves {
+        let more = if shelf.more.is_some() || shelf.rest.is_some() {
+            " and more"
+        } else {
+            ""
+        };
+        let count = shelf.items.len();
+        println!("-- {}: {count}{more}, {:?}", shelf.title, shelf.follow);
+        for item in shelf.items.iter().take(5) {
+            match item {
+                Item::Track(t, _) => println!(
+                    "{:>8} {:?} {} / {} [{}] {}",
+                    t.duration_label(),
+                    t.kind,
+                    t.title,
+                    t.artist,
+                    t.album,
+                    t.note
+                ),
+                Item::Card(card) => println!("         {} / {}", card.title, card.subtitle),
+            }
+        }
+    }
+}
+
+/// The page behind the first entry that has one.
+fn first_page(shelves: &[Shelf]) -> Option<&esound_rs::models::PageLink> {
+    let items = shelves.iter().flat_map(|shelf| &shelf.items);
+    items.into_iter().find_map(|item| match item {
+        Item::Card(card) => match &card.link {
+            Link::Page(link) => Some(link),
+            _ => None,
+        },
+        Item::Track(..) => None,
+    })
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -36,6 +76,9 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
         }
+        for shelves in [&found.artists, &found.albums, &found.podcasts] {
+            list(shelves);
+        }
     }
     if !queries.is_empty() {
         return Ok(());
@@ -50,25 +93,28 @@ async fn main() -> anyhow::Result<()> {
 
     println!("== search 'daft punk' ==");
     let res = search(&dz, &yt, "daft punk").await?;
-    println!(
-        "tracks={} albums={} artists={}",
-        res.tracks.len(),
-        res.albums.len(),
-        res.artists.len()
-    );
-    if let Some(t) = res.tracks.first() {
-        println!("  first track: {} — {}", t.title, t.artist);
+    println!("tracks={} videos={}", res.tracks.len(), res.videos.len());
+    for (name, shelves) in [
+        ("artist", &res.artists),
+        ("album", &res.albums),
+        ("podcast", &res.podcasts),
+    ] {
+        let Some(link) = first_page(shelves) else {
+            println!("== no {name} ==");
+            continue;
+        };
+        let started = Instant::now();
+        let page = yt.page(link).await?;
+        let took = started.elapsed();
+        println!(
+            "== {name}: {} / {} ({took:.1?}) ==",
+            page.title, page.subtitle
+        );
+        list(&page.shelves);
     }
 
-    if let Some(a) = res.albums.first() {
-        println!("== album detail: {} ==", a.title);
-        let detail = dz.album(a.id).await?;
-        println!(
-            "  '{}' has {} tracks",
-            detail.card.title,
-            detail.tracks.len()
-        );
-    }
+    println!("== podcasts ==");
+    list(&[yt.shows().await?]);
 
     println!("== new releases ==");
     let releases = dz.new_releases().await?;

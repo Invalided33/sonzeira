@@ -1,38 +1,77 @@
 //! Chooses the size of artwork, turns it into pixels and finds its main colour.
 
 use crate::theme;
-use egui::{Color32, ColorImage, Rgba};
+use egui::{Color32, ColorImage, Rgba, Vec2, vec2};
 use std::simd::{StdFloat, prelude::*};
 use std::sync::LazyLock;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
 
-/// A link to the same artwork that looks sharp on this many pixels, where the
-/// one at hand does not. The catalog and YouTube Music both name the size in
-/// their links. Videos only have one that is larger, and a few lack it.
-pub fn sharper(url: &str, pixels: f32) -> Option<String> {
-    // Links from lists have about the first size. The catalog has all of these
-    // ready, and takes up to a second to draw any other.
-    const SIZES: [u32; 4] = [250, 500, 1000, 1200];
-    // Enlarged this little, a picture still looks sharp.
-    let enough = |size: &u32| *size as f32 * 1.15 >= pixels;
-    let size = SIZES.into_iter().find(enough).unwrap_or(1200);
-    if size == SIZES[0] {
-        return None;
-    }
+/// Enlarged this little, a picture still looks sharp.
+const TOLERANCE: f32 = 1.15;
+
+/// A link to the same artwork that looks sharp when it fills a place of this
+/// size in pixels, where the one at hand does not. The catalog and Google both
+/// name the size in their links. Videos only have one still that is larger, and
+/// a few lack it.
+pub fn sharper(url: &str, place: Vec2) -> Option<String> {
+    let zoom = |size: Vec2| (place / size).max_elem();
     if let Some(rest) = url.strip_prefix("https://i.ytimg.com/vi/") {
         let (video, _) = rest.split_once('/')?;
-        return Some(format!("https://i.ytimg.com/vi/{video}/maxresdefault.jpg"));
+        // Lists have stills of about this size.
+        let blurred = zoom(vec2(400.0, 225.0)) > TOLERANCE;
+        return blurred.then(|| format!("https://i.ytimg.com/vi/{video}/maxresdefault.jpg"));
     }
-    if let Some((base, _)) = url.rsplit_once("=w") {
-        return Some(format!("{base}=w{size}-h{size}-l90-rj"));
+    if let Some((base, format)) = url.rsplit_once('=')
+        && let Some(size) = google_size(format)
+    {
+        let zoom = zoom(size);
+        if zoom <= TOLERANCE {
+            return None;
+        }
+        let factor = step(&[250, 500, 1000, 2000], size.x * zoom) as f32 / size.x;
+        let scaled = |part: &str| match google_length(part) {
+            Some((side, length)) => format!("{side}{:.0}", length * factor),
+            None => part.to_owned(),
+        };
+        let format: Vec<_> = format.split('-').map(scaled).collect();
+        return Some(format!("{base}={}", format.join("-")));
     }
+    // The catalog takes up to a second to draw a size that it does not have.
     let (base, file) = url.rsplit_once('/')?;
     let (old, format) = file.split_once('-')?;
     let (width, height) = old.split_once('x')?;
-    let is_size = width == height && width.parse::<u32>().is_ok();
-    is_size.then(|| format!("{base}/{size}x{size}-{format}"))
+    let size = width.parse().ok().filter(|_| width == height)?;
+    let zoom = zoom(Vec2::splat(size));
+    let size = step(&[250, 500, 1000, 1200], size * zoom);
+    (zoom > TOLERANCE).then(|| format!("{base}/{size}x{size}-{format}"))
+}
+
+/// The smallest of these sizes that is large enough, or the largest one.
+fn step(sizes: &[u32], pixels: f32) -> u32 {
+    let enough = |size: &&u32| **size as f32 * TOLERANCE >= pixels;
+    let step = sizes.iter().find(enough).or(sizes.last());
+    step.copied().unwrap_or_default()
+}
+
+/// Google draws a picture the way that the end of its link says, such as
+/// `w302-h302-l90-rj`, or `s96-c-k` for a square.
+fn google_size(format: &str) -> Option<Vec2> {
+    let length = |wanted| {
+        let mut lengths = format.split('-').filter_map(google_length);
+        lengths.find_map(|(side, length)| (side == wanted).then_some(length))
+    };
+    let square = || length('s').map(Vec2::splat);
+    let size = length('w').zip(length('h')).map(Vec2::from);
+    size.or_else(square).filter(|size| size.min_elem() > 0.0)
+}
+
+fn google_length(part: &str) -> Option<(char, f32)> {
+    let side = part.chars().next().filter(|c| "whs".contains(*c))?;
+    let digits = &part[1..];
+    let is_number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    Some((side, digits.parse().ok().filter(|_| is_number)?))
 }
 
 /// Artwork, decoded off the UI thread.
@@ -142,6 +181,7 @@ mod tests {
             format!("https://cdn-images.dzcdn.net/images/cover/ab12/{size}-000000-80-0-0.jpg")
         };
         let list = deezer("250x250");
+        let square = |url: &str, pixels| sharper(url, Vec2::splat(pixels));
         // A row, an album of the home page and its own page on a dense
         // phone, the player and a very large window.
         for (pixels, size) in [
@@ -152,23 +192,50 @@ mod tests {
             (967.0, Some("1000x1000")),
             (3000.0, Some("1200x1200")),
         ] {
-            assert_eq!(sharper(&list, pixels), size.map(deezer), "{pixels}");
+            assert_eq!(square(&list, pixels), size.map(deezer), "{pixels}");
         }
-        assert_eq!(
-            sharper(
-                "https://yt3.googleusercontent.com/R_c=jQ-w=w302-h302-l90-rj",
-                900.0
+
+        let google = |format| format!("https://yt3.googleusercontent.com/R_c=jQ-w={format}");
+        // An album, an artist, a channel and the banner of an artist, which
+        // fills the width of the screen and is cut at both sides.
+        for (format, place, expected) in [
+            (
+                "w302-h302-l90-rj",
+                (900.0, 900.0),
+                Some("w1000-h1000-l90-rj"),
             ),
-            Some("https://yt3.googleusercontent.com/R_c=jQ-w=w1000-h1000-l90-rj".into())
-        );
-        assert_eq!(
-            sharper(
-                "https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg?sqp=-oa&rs=AM",
-                900.0
+            ("w302-h302-l90-rj", (340.0, 340.0), None),
+            ("w120-h120-l90-rj", (130.0, 130.0), None),
+            ("w120-h120-l90-rj", (375.0, 375.0), Some("w500-h500-l90-rj")),
+            (
+                "s96-c-k-c0x00ffffff-no-rj",
+                (250.0, 250.0),
+                Some("s250-c-k-c0x00ffffff-no-rj"),
             ),
-            Some("https://i.ytimg.com/vi/fHI8X4OXluQ/maxresdefault.jpg".into())
-        );
-        assert_eq!(sharper("https://api.deezer.com/album/1/image", 900.0), None);
+            (
+                "w540-h225-p-l90-rj",
+                (924.0, 473.0),
+                Some("w1000-h417-p-l90-rj"),
+            ),
+            ("w1400-h583-p-l90-rj", (924.0, 473.0), None),
+        ] {
+            let place = Vec2::from(place);
+            let expected = expected.map(google);
+            assert_eq!(sharper(&google(format), place), expected, "{format}");
+        }
+
+        let still = "https://i.ytimg.com/vi/fHI8X4OXluQ/hqdefault.jpg?sqp=-oa&rs=AM";
+        let large = "https://i.ytimg.com/vi/fHI8X4OXluQ/maxresdefault.jpg";
+        assert_eq!(square(still, 900.0).as_deref(), Some(large));
+        assert_eq!(sharper(still, vec2(440.0, 247.0)), None);
+        // The covers of podcasts are signed. Another size would be refused.
+        for link in [
+            "https://i.ytimg.com/pl_c/PLa=w/studio_square_thumbnail.jpg?sqp=CO&rs=w2-h2x",
+            "https://i.ytimg.com/pl_c/PLa/studio_square_thumbnail.jpg?sqp=CO&rs=AOn4-w9",
+            "https://api.deezer.com/album/1/image",
+        ] {
+            assert_eq!(square(link, 900.0), None);
+        }
     }
 
     /// A picture with every hue in it, and some noise.

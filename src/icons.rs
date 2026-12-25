@@ -23,6 +23,11 @@ pub const PLAYLIST: &str = "\u{E6AA}";
 pub const DOWNLOAD_SIMPLE: &str = "\u{E20C}";
 pub const ARROW_LEFT: &str = "\u{E058}";
 pub const CARET_DOWN: &str = "\u{E136}";
+pub const CARET_LEFT: &str = "\u{E138}";
+pub const CARET_RIGHT: &str = "\u{E13A}";
+pub const ARTIST: &str = "\u{E4C2}";
+pub const ALBUM: &str = "\u{ECAC}";
+pub const PODCAST: &str = "\u{E326}";
 
 // --- player ------------------------------------------------------------
 pub const PLAY: &str = "\u{F3D0}";
@@ -30,7 +35,10 @@ pub const PAUSE: &str = "\u{F39E}";
 pub const SKIP_BACK: &str = "\u{F5A4}";
 pub const SKIP_FORWARD: &str = "\u{F5A6}";
 pub const SPEAKER_HIGH: &str = "\u{E44A}";
+pub const BACK_A_BIT: &str = "\u{E038}";
+pub const FORWARD_A_BIT: &str = "\u{E036}";
 pub const LYRICS: &str = "\u{E75C}";
+pub const NOTES: &str = "\u{E2CE}";
 pub const QUEUE: &str = "\u{E6AC}";
 
 // --- actions -----------------------------------------------------------
@@ -40,6 +48,8 @@ pub const LIST_PLUS: &str = "\u{E2F8}";
 pub const PLAY_NEXT: &str = "\u{E01A}";
 pub const DOWNLOADED: &str = "\u{F028}";
 pub const TRASH: &str = "\u{E4A6}";
+pub const PLUS: &str = "\u{E3D4}";
+pub const CHECK: &str = "\u{E182}";
 pub const DOTS_THREE: &str = "\u{E208}";
 pub const X: &str = "\u{E4F6}";
 pub const SHIELD_CHECK: &str = "\u{E40C}";
