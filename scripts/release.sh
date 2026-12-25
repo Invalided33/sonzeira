@@ -12,7 +12,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-notes="$(awk -v v="## $version" '$0 == v {on = 1; next} /^## / {on = 0} on' CHANGELOG.md)"
+# GitHub shows each line break of the notes. Join the lines of an entry.
+notes="$(awk -v v="## $version" '
+    $0 == v {on = 1; next}
+    /^## /  {on = 0}
+    on      {if (!sub(/^  +/, " ")) printf "\n"; printf "%s", $0}
+' CHANGELOG.md)"
 [[ -n "$notes" ]] || { echo "CHANGELOG.md has no section '## $version'"; exit 1; }
 if [[ "${1:-}" != --build && -n "$(git status --porcelain)" ]]; then
     echo "Commit your changes first."; exit 1
