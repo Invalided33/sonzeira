@@ -1,27 +1,34 @@
 # <img src="assets/icon.png" width="40" alt=""> Sonzeira
 
-Player de música para Android e computador, escrito em Rust com
-[egui](https://github.com/emilk/egui). Busca, toca, baixa e organiza músicas, sem
-conta e sem anúncios. Favoritas, playlists e downloads ficam só no aparelho.
+Player de música e podcasts para Android e computador, escrito em Rust com
+[egui](https://github.com/emilk/egui). Busca, toca, baixa e organiza, sem conta e
+sem anúncios. Favoritas, playlists e downloads ficam só no aparelho.
 
 **[Baixar a última versão](https://github.com/Invalided33/sonzeira/releases/latest)**
 
 <p align="center">
-  <a href="docs/demo.mp4"><img src="docs/demo.webp" width="300" alt="Da busca ao player, à letra, à fila e à busca nas favoritas"></a>
+  <a href="docs/demo.mp4"><img src="docs/demo.webp" width="300" alt="Da busca à página do artista, ao player com letra e fila, e a um podcast que continua de onde parou"></a>
 </p>
 
 <p align="center"><sub>Gravado no app, sem cortes. Toque para abrir em mp4.</sub></p>
 
-| Início | Busca | Biblioteca | Player | Letra | A seguir |
-|---|---|---|---|---|---|
-| <img src="docs/inicio.webp" width="112" alt="Início"> | <img src="docs/busca.webp" width="112" alt="Busca"> | <img src="docs/biblioteca.webp" width="112" alt="Biblioteca"> | <img src="docs/player.webp" width="112" alt="Player"> | <img src="docs/letra.webp" width="112" alt="Letra"> | <img src="docs/fila.webp" width="112" alt="A seguir"> |
+| Início | Busca | Artista | Podcast |
+|:---:|:---:|:---:|:---:|
+| <img src="docs/inicio.webp" width="170" alt="Início"> | <img src="docs/busca.webp" width="170" alt="Busca"> | <img src="docs/artista.webp" width="170" alt="Página de um artista"> | <img src="docs/podcast.webp" width="170" alt="Página de um podcast"> |
+| **Biblioteca** | **Player** | **Letra** | **A seguir** |
+| <img src="docs/biblioteca.webp" width="170" alt="Biblioteca"> | <img src="docs/player.webp" width="170" alt="Player"> | <img src="docs/letra.webp" width="170" alt="Letra"> | <img src="docs/fila.webp" width="170" alt="A seguir"> |
 
 ![A versão para computador](docs/desktop.webp)
 
 ## O que faz
 
-- Mostra lançamentos e músicas em alta, álbuns e artistas.
-- Busca músicas, vídeos, artistas e álbuns.
+- Mostra lançamentos, podcasts e músicas em alta.
+- Busca músicas, vídeos, artistas, álbuns, podcasts e episódios.
+- Abre a página de cada artista, com as mais tocadas, álbuns, singles, clipes,
+  shows e artistas parecidos.
+- Abre a página de cada podcast. Um episódio continua de onde você parou e emenda
+  no seguinte.
+- Segue artistas, canais e podcasts, que ficam numa aba da Biblioteca.
 - Toca a faixa inteira no melhor áudio que o YouTube oferece sem conta Premium.
 - Continua com uma rádio a partir da música escolhida.
 - Avança e volta na barra do player, mesmo no que ainda não baixou.
@@ -65,34 +72,58 @@ aparece:
 | `ATV` | música lançada | Músicas |
 | `OMV` | clipe | Músicas |
 | `OFFICIAL_SOURCE_MUSIC` | outro vídeo oficial, como um show inteiro | Músicas |
-| os demais | envios de outras pessoas, podcasts | Vídeos |
+| `PODCAST_EPISODE` | episódio de podcast | Podcasts |
+| os demais | envios de outras pessoas | Vídeos |
 
 Duração e palavras do título não contam. O que o YouTube Music não consegue tocar
-fica fora da lista. Artistas e álbuns vêm do Deezer, e também as músicas quando o
-YouTube não responde. O código está em [`src/search.rs`](src/search.rs).
+fica fora da lista. Artistas, álbuns, podcasts e episódios vêm de buscas próprias
+dele, feitas ao mesmo tempo. O Deezer só entra quando o YouTube não responde. O
+código está em [`src/search.rs`](src/search.rs).
+
+### Artistas, álbuns e podcasts
+
+Uma página do YouTube Music chega como uma lista de prateleiras. Cada uma traz o
+título, a forma (lista, grade ou fila lateral), os itens e o endereço de onde
+continua. Cada item diz o que é, de quem é e para onde leva. O app desenha o que
+recebe: não escolhe as prateleiras nem limita quantos itens há, e o resto de uma
+lista longa chega antes de a pessoa alcançar o fim. O leitor está em
+[`src/youtube/page.rs`](src/youtube/page.rs) e o desenho em
+[`src/app/shelves.rs`](src/app/shelves.rs).
+
+Os episódios tocam na ordem em que a página do podcast os mostra. Um episódio
+aberto de outro lugar, como a busca, segue a ordem da playlist do programa, que às
+vezes é a contrária. O app guarda onde a pessoa está em cada um. Os que não acabaram
+ficam em "Continuar ouvindo", no Início, até o fim ou até alguém marcar como ouvido.
 
 ### Áudio
 
-O Deezer fornece só o catálogo: nomes, capas e listas. O áudio vem do YouTube.
-Um resultado da busca já é uma gravação exata. Uma faixa de um álbum do Deezer
-precisa ser encontrada antes, por artista, título, versão e duração.
+O áudio vem do YouTube. Um resultado da busca já é uma gravação exata. Os
+lançamentos e as músicas em alta do Início vêm do Deezer, que só fornece nomes,
+capas e listas. Essas faixas precisam ser encontradas antes, por artista, título,
+versão e duração.
 
 O melhor formato é Opus, com cerca de 130 kbps e 48 kHz (itag 251). O app prefere a
 gravação original a dublagens e à variante com a dinâmica comprimida. Algumas
-gravações só existem em AAC. Essas ficam inteiras na memória e começam depois de
-baixar.
+gravações só existem em AAC, e tocam do mesmo jeito.
 
 A transferência fica cerca de meio minuto à frente do que toca. Avançar leva a
 transferência direto ao novo ponto. Uma conexão que cai é retomada por até dois
 minutos, também na troca entre Wi-Fi e dados móveis.
 
-A duração não tem limite. Em Opus, o app guarda até 64 MB da gravação, cerca de uma
-hora, e busca de novo o que passou disso se a pessoa voltar. Um download vai direto
-para o disco.
+A duração não tem limite. O app guarda na memória até 64 MB da gravação, cerca de
+uma hora, e busca de novo o que passou disso se a pessoa voltar. Um download vai
+direto para o disco.
 
 As letras vêm do [LRCLIB](https://lrclib.net/docs), que recebe título, artista,
 álbum e duração da música. Os tempos só são usados quando a duração bate, com até
 três segundos de diferença.
+
+### Biblioteca
+
+Favoritas, playlists e o resto ficam num arquivo JSON. A cada mudança, o app
+escreve um arquivo novo, espera o disco confirmar e só então ele toma o lugar do
+antigo. Se o aparelho desligar no meio, fica a versão de antes ou a nova, nunca um
+pedaço ([`src/storage.rs`](src/storage.rs)).
 
 ### Desempenho
 
@@ -128,7 +159,8 @@ funcionou, por 30 minutos ou até o aparelho trocar de rede:
    aceitava por QUIC o que recusava por TCP no mesmo endereço.
 3. **Um túnel WireGuard** até o Cloudflare WARP ([`src/tunnel.rs`](src/tunnel.rs)),
    usado só para o áudio. Roda dentro do app, sem root nem `VpnService`, e não
-   afeta outros apps. Fica desligado até a pessoa aceitar os termos da Cloudflare.
+   afeta outros apps. Fica desligado até a pessoa aceitar os termos da Cloudflare,
+   no escudo ao lado do botão de atualizar.
 
 Os dois desvios dependem do que o YouTube aceita, e isso pode mudar.
 
@@ -185,18 +217,20 @@ troque também `repository` no `Cargo.toml`: é lá que o app procura atualizaç
 ```
 src/
   app.rs          telas, miniplayer, diálogos e estado
-  app/            player em tela cheia, busca na biblioteca e testes da interface
+  app/            prateleiras, páginas de artistas e podcasts, player em tela
+                  cheia, busca na biblioteca e testes da interface
   engine.rs       tarefas de rede e disco, e os eventos para a interface
   search.rs       o que a busca mostra
   youtube.rs      YouTube e YouTube Music: busca, tipos, rádio e áudio
-  deezer.rs       catálogo
-  lyrics.rs       letras do LRCLIB
+  youtube/        leitura das páginas e listas do YouTube Music
+  deezer.rs       lançamentos, músicas em alta e a busca de reserva
+  lyrics.rs       letras do LRCLIB e textos dos episódios
   queue.rs        fila e rádio
   source.rs       origem do áudio, caminhos de rede e transferência
   http3.rs        pedidos por HTTP/3
   tunnel.rs       WireGuard dentro do app
   audio.rs        decodificação
-  audio/          mudança da taxa de amostragem
+  audio/          mudança da taxa de amostragem, e AAC que toca enquanto baixa
   player.rs       reprodução: fila do decodificador, posição, pausa e volume
   player/         saída de som de cada sistema e foco de áudio
   simd.rs         os cálculos feitos em cada amostra do som
@@ -238,5 +272,16 @@ Projeto independente e educativo, sem ligação com YouTube, Google, Deezer, LRC
 Cloudflare ou eSound. Quem usa responde pelos termos desses serviços. Músicas,
 capas e letras pertencem a seus donos.
 
-A interface usa Fira Sans (SIL OFL) e ícones Phosphor (MIT). As licenças estão em
-[`assets/`](assets).
+## Licença
+
+Faça o que quiser com este projeto: usar, copiar, mudar, vender. Não precisa pedir
+nem citar ninguém. A licença é a [0BSD](LICENSE), que também diz que não há
+garantia nenhuma.
+
+Ela vale para o que é daqui. O que vem de outros guarda a própria licença: a fonte
+Fira Sans (SIL OFL) e os ícones Phosphor (MIT), com os textos em [`assets/`](assets),
+e as bibliotecas em Rust. Quase todas são MIT, Apache ou BSD. Duas são MPL 2.0,
+[Symphonia](https://github.com/pdeljanov/Symphonia) e
+[option-ext](https://github.com/soc/option-ext): quem mudar os arquivos delas e
+distribuir o resultado precisa publicar essas mudanças.
+`cargo tree -f '{p} {l}'` lista todas.
