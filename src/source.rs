@@ -1,78 +1,34 @@
-//! Audio source resolution.
+//! Where the audio of a track comes from, unless it has been downloaded.
 //!
 //! A track is separate from its audio. The first step gives it a YouTube video,
 //! unless it already names one, and the second gives that video a stream.
 //!
-//! Local audio files take priority. For streaming, use only a full
-//! recording from YouTube. Surface unavailable or restricted tracks to
-//! the caller so the app can explain the problem without playing a clip.
+//! Use only a full recording from YouTube. Surface unavailable or restricted
+//! tracks to the caller so the app can explain the problem without playing a
+//! clip.
 //!
 //! YouTube distrusts some networks and refuses anonymous playback there. Audio
-//! then takes another [`Route`], and only audio.
+//! then takes another [`Route`]. After too many questions, such as searches, it
+//! stops answering them as well. Then the tunnel asks, see [`Questions`].
 
 use crate::models::SavedTrack;
 use crate::tunnel::{Profile, Tunnel};
-use crate::youtube::{AudioStream, AudioUnavailable, Innertube};
-use anyhow::{Context, Result, anyhow, bail};
+use crate::youtube::{AudioStream, AudioUnavailable, Innertube, Web, refusal};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
-use reqwest::{StatusCode, header};
+use futures::future::BoxFuture;
+use reqwest::{Request, Response, StatusCode, header};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::{IpAddr, UdpSocket};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Notify, OnceCell};
 use tokio::time::timeout;
-
-/// A concrete, playable audio handle.
-#[derive(Debug, Clone)]
-pub enum Playable {
-    /// A remote file whose bytes should be fetched over HTTP.
-    Stream(AudioStream),
-    /// A local file on disk (downloaded or user-imported).
-    File(PathBuf),
-}
-
-// -------------------------------------------------------------------------
-// Sync sources — plain `AudioSource` trait.
-// -------------------------------------------------------------------------
-
-/// A strategy that turns a catalog track into something playable.
-pub trait AudioSource: Send + Sync {
-    /// Stable identifier (e.g. `"local-file"`).
-    fn id(&self) -> &'static str;
-    /// Human-readable name for the UI.
-    fn display_name(&self) -> &'static str;
-    /// Whether this source can resolve the given track.
-    fn can_resolve(&self, track: &SavedTrack) -> bool;
-    /// Resolve the track into a [`Playable`].
-    fn resolve(&self, track: &SavedTrack) -> Result<Playable>;
-}
-
-/// Prefers a downloaded/local copy when present.
-pub struct LocalFileSource;
-
-impl AudioSource for LocalFileSource {
-    fn id(&self) -> &'static str {
-        "local-file"
-    }
-    fn display_name(&self) -> &'static str {
-        "Downloaded / local file"
-    }
-    fn can_resolve(&self, track: &SavedTrack) -> bool {
-        track.is_downloaded()
-    }
-    fn resolve(&self, track: &SavedTrack) -> Result<Playable> {
-        match &track.local_path {
-            Some(p) if PathBuf::from(p).exists() => Ok(Playable::File(PathBuf::from(p))),
-            _ => bail!("no local copy for '{}'", track.title),
-        }
-    }
-}
 
 fn stream_is_current(uri: &str, now: SystemTime) -> bool {
     let Ok(url) = url::Url::parse(uri) else {
@@ -123,29 +79,131 @@ fn network() -> Network {
 /// An enabled tunnel. It connects when first needed.
 struct TunnelRoute {
     profile: Profile,
-    open: OnceCell<(Tunnel, Innertube)>,
+    open: OnceCell<OpenTunnel>,
+    /// When it did not connect for the last time.
+    failed: Mutex<Option<Instant>>,
+}
+
+struct OpenTunnel {
+    http: reqwest::Client,
+    yt: Innertube,
+    /// Closes when dropped.
+    _tunnel: Tunnel,
 }
 
 impl TunnelRoute {
+    fn new(profile: Profile) -> Self {
+        Self {
+            profile,
+            open: OnceCell::new(),
+            failed: Mutex::default(),
+        }
+    }
+
+    async fn open(&self) -> Result<&OpenTunnel> {
+        let asked = Instant::now();
+        // Without a box, the task of every song would keep room for this.
+        let connect = || Box::pin(self.connect(asked));
+        self.open.get_or_try_init(connect).await.map_err(|e| {
+            log::warn!("tunnel: {e:#}");
+            AudioUnavailable::TunnelDown.into()
+        })
+    }
+
+    async fn connect(&self, asked: Instant) -> Result<OpenTunnel> {
+        // Those who waited for the same attempt share its failure.
+        let failed = *self.failed.lock().unwrap();
+        ensure!(failed.is_none_or(|at| at < asked), "still no connection");
+        let tunnel = Tunnel::open(&self.profile).await.inspect_err(|_| {
+            *self.failed.lock().unwrap() = Some(Instant::now());
+        })?;
+        let http = tunnel.client(crate::http::builder()?)?;
+        Ok(OpenTunnel {
+            yt: Innertube::new(http.clone()),
+            http,
+            _tunnel: tunnel,
+        })
+    }
+
     async fn audio_stream(&self, video_id: &str) -> Result<AudioStream> {
-        let (_, yt) = self
-            .open
-            .get_or_try_init(|| async {
-                let tunnel = Tunnel::open(&self.profile).await?;
-                let http = tunnel.client(crate::http::builder()?)?;
-                anyhow::Ok((tunnel, Innertube::new(http)))
-            })
-            .await
-            .map_err(|e| {
-                log::warn!("tunnel: {e:#}");
-                AudioUnavailable::TunnelDown
-            })?;
+        let yt = &self.open().await?.yt;
         match yt.audio_stream(video_id).await {
             // The network changed since the last song, and with it went the
             // connection of this request. The next one is new.
             Err(e) if !e.is::<AudioUnavailable>() => yt.audio_stream(video_id).await,
             result => result,
         }
+    }
+
+    async fn ask(&self, question: &Request) -> Result<Response> {
+        let http = &self.open().await?.http;
+        let answer = match http.execute(copy(question)).await {
+            // The same goes for this one.
+            Err(e) if !e.is_timeout() => http.execute(copy(question)).await,
+            answer => answer,
+        }?;
+        match refusal(answer.status(), answer.headers()) {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(answer),
+        }
+    }
+}
+
+fn copy(question: &Request) -> Request {
+    question.try_clone().expect("a question is not a stream")
+}
+
+type TunnelSlot = Mutex<Option<Arc<TunnelRoute>>>;
+
+/// Asks the websites of YouTube. When they refuse to answer this address, the
+/// tunnel asks. For a while, it then does so at once: the refusal ends some
+/// time after the last request.
+struct Questions {
+    http: reqwest::Client,
+    tunnel: Arc<TunnelSlot>,
+    /// Until when to assume a refusal, and on which network.
+    refused: Mutex<Option<(Instant, Network)>>,
+}
+
+impl Questions {
+    fn is_refused(&self) -> bool {
+        let refused = *self.refused.lock().unwrap();
+        refused.is_some_and(|(until, place)| until > Instant::now() && place == network())
+    }
+
+    async fn answer(&self, question: Request) -> Result<Response> {
+        let tunnel = self.tunnel.lock().unwrap().clone();
+        let mut trouble = None;
+        if let Some(tunnel) = &tunnel
+            && self.is_refused()
+        {
+            match tunnel.ask(&question).await {
+                Ok(answer) => return Ok(answer),
+                Err(e) => trouble = Some(e),
+            }
+        }
+        // Without a connection, the tunnel has none either.
+        let answer = self.http.execute(copy(&question)).await?;
+        if refusal(answer.status(), answer.headers()).is_none() {
+            *self.refused.lock().unwrap() = None;
+            return Ok(answer);
+        }
+        if let Some(trouble) = trouble {
+            return Err(trouble);
+        }
+        let Some(tunnel) = tunnel else {
+            return Ok(answer);
+        };
+        let answer = tunnel.ask(&question).await?;
+        log::info!("YouTube refuses to answer this address, but not the tunnel");
+        *self.refused.lock().unwrap() = Some((Instant::now() + DETOUR_MEMORY, network()));
+        Ok(answer)
+    }
+}
+
+impl Web for Questions {
+    fn ask(&self, question: Request) -> BoxFuture<'_, Result<Response>> {
+        Box::pin(self.answer(question))
     }
 }
 
@@ -161,9 +219,9 @@ fn is_final(error: &AudioUnavailable) -> bool {
 pub struct YouTubeSource {
     yt: Innertube,
     http3: Innertube,
-    tunnel: Mutex<Option<Arc<TunnelRoute>>>,
+    tunnel: Arc<TunnelSlot>,
     video_cache: Mutex<HashMap<u64, Arc<OnceCell<String>>>>,
-    url_cache: Mutex<HashMap<String, AudioStream>>,
+    url_cache: Mutex<HashMap<String, Arc<AudioStream>>>,
     /// The route that worked while a simpler one was refused. Prefer it until then.
     detour: Mutex<Option<(Route, Instant)>>,
     /// Do not ask from this address again before then.
@@ -174,10 +232,16 @@ pub struct YouTubeSource {
 
 impl YouTubeSource {
     pub fn new(http: reqwest::Client) -> Result<Self> {
+        let tunnel = Arc::<TunnelSlot>::default();
+        let questions = Questions {
+            http: http.clone(),
+            tunnel: Arc::clone(&tunnel),
+            refused: Mutex::default(),
+        };
         Ok(Self {
-            yt: Innertube::new(http.clone()),
+            yt: Innertube::new(http.clone()).asking(Box::new(questions)),
             http3: Innertube::over_http3(http)?,
-            tunnel: Mutex::default(),
+            tunnel,
             video_cache: Mutex::default(),
             url_cache: Mutex::default(),
             detour: Mutex::default(),
@@ -186,23 +250,16 @@ impl YouTubeSource {
         })
     }
 
-    pub fn id(&self) -> &'static str {
-        "youtube"
-    }
-
-    pub fn display_name(&self) -> &'static str {
-        "YouTube (full length)"
+    /// For what YouTube knows about music, wherever it answers.
+    pub fn innertube(&self) -> &Innertube {
+        &self.yt
     }
 
     /// Choose the route for networks that YouTube refuses. Turning it off
     /// closes the tunnel, so forget the streams that depend on it.
     pub fn set_tunnel(&self, profile: Option<Profile>) {
-        *self.tunnel.lock().unwrap() = profile.map(|profile| {
-            Arc::new(TunnelRoute {
-                profile,
-                open: OnceCell::new(),
-            })
-        });
+        let route = profile.map(|profile| Arc::new(TunnelRoute::new(profile)));
+        *self.tunnel.lock().unwrap() = route;
         self.url_cache.lock().unwrap().clear();
     }
 
@@ -236,13 +293,13 @@ impl YouTubeSource {
         if !self.can_resolve(track) {
             bail!("no matching recording for '{}'", track.title);
         }
-        let slot = self
-            .video_cache
-            .lock()
-            .unwrap()
-            .entry(track.id)
-            .or_default()
-            .clone();
+        let slot = Arc::clone(
+            self.video_cache
+                .lock()
+                .unwrap()
+                .entry(track.id)
+                .or_default(),
+        );
         slot.get_or_try_init(|| {
             self.yt
                 .match_track(&track.artist, &track.title, track.duration)
@@ -252,7 +309,7 @@ impl YouTubeSource {
     }
 
     /// Return only a full stream. A player restriction propagates to the caller.
-    pub async fn resolve_stream(&self, track: &SavedTrack) -> Result<AudioStream> {
+    pub async fn resolve_stream(&self, track: &SavedTrack) -> Result<Arc<AudioStream>> {
         let video_id = self.match_video(track).await?;
         self.follow_network(network());
         // A signed URL cached before a long pause may have expired. Drop it
@@ -261,7 +318,7 @@ impl YouTubeSource {
             let mut cache = self.url_cache.lock().unwrap();
             if let Some(stream) = cache.get(&video_id) {
                 if stream_is_current(&stream.url, SystemTime::now()) {
-                    return Ok(stream.clone());
+                    return Ok(Arc::clone(stream));
                 }
                 cache.remove(&video_id);
             }
@@ -281,7 +338,7 @@ impl YouTubeSource {
     }
 
     /// Go around a refusal, and remember how for the next songs.
-    async fn request_stream(&self, video_id: &str) -> Result<AudioStream> {
+    async fn request_stream(&self, video_id: &str) -> Result<Arc<AudioStream>> {
         let mut refusal = None;
         for route in self.routes() {
             let result = match route {
@@ -300,10 +357,11 @@ impl YouTubeSource {
                         *self.detour.lock().unwrap() =
                             Some((route, Instant::now() + DETOUR_MEMORY));
                     }
+                    let stream = Arc::new(stream);
                     self.url_cache
                         .lock()
                         .unwrap()
-                        .insert(video_id.to_owned(), stream.clone());
+                        .insert(video_id.to_owned(), Arc::clone(&stream));
                     return Ok(stream);
                 }
                 Err(e) => e,
@@ -342,14 +400,14 @@ impl YouTubeSource {
 
     /// Replace a stream that keeps failing. If the CDN refused it, either its
     /// signature expired or YouTube no longer trusts its session.
-    async fn renew(&self, stream: AudioStream, refused: bool) -> Result<AudioStream> {
+    async fn renew(&self, stream: Arc<AudioStream>, refused: bool) -> Result<Arc<AudioStream>> {
         self.follow_network(network());
         if refused {
             self.yt.distrust(&stream);
             self.http3.distrust(&stream);
             let tunnel = self.tunnel.lock().unwrap().clone();
-            if let Some((_, yt)) = tunnel.as_ref().and_then(|tunnel| tunnel.open.get()) {
-                yt.distrust(&stream);
+            if let Some(open) = tunnel.as_ref().and_then(|tunnel| tunnel.open.get()) {
+                open.yt.distrust(&stream);
             }
         }
         self.url_cache.lock().unwrap().remove(&stream.video_id);
@@ -359,12 +417,12 @@ impl YouTubeSource {
     /// Transfer a stream into `out`, surviving interruptions and network
     /// changes. A playback buffer decides what it needs next. Any other buffer
     /// receives the whole file as fast as possible.
-    pub async fn fetch(&self, stream: AudioStream, out: &GrowingBuffer) -> Result<()> {
+    pub async fn fetch(&self, stream: Arc<AudioStream>, out: &GrowingBuffer) -> Result<()> {
         transfer(stream, out, |stale, refused| self.renew(stale, refused)).await
     }
 
     /// Save a stream while it arrives. A long recording may not fit in memory.
-    pub(crate) async fn download(&self, stream: AudioStream, path: &Path) -> Result<()> {
+    pub(crate) async fn download(&self, stream: Arc<AudioStream>, path: &Path) -> Result<()> {
         let file = tokio::fs::File::create(path).await?;
         save(stream, file, |stale, refused| self.renew(stale, refused)).await
     }
@@ -396,8 +454,6 @@ struct BufferInner {
     chunks: BTreeMap<u64, Bytes>,
     /// Total size of the chunks, or of the file.
     len: u64,
-    /// Local audio is read from there, and has no chunks.
-    file: Option<Arc<Mutex<File>>>,
     sealed: bool,
     /// If the fetcher hit a hard error before completing, it lands here
     /// and anyone waiting on `wait_until_ready` surfaces it. Readers that
@@ -417,7 +473,6 @@ struct BufferInner {
     position: u64,
     /// The newest reader cannot continue without the bytes at `position`.
     waiting: bool,
-    moved: Arc<Notify>,
 }
 
 impl BufferInner {
@@ -469,11 +524,37 @@ impl BufferInner {
     }
 }
 
+/// The audio that all writers and readers of a buffer share.
+struct Recording {
+    inner: Mutex<BufferInner>,
+    /// Local audio is read from there, and has no chunks. The disk can take its
+    /// time, so this has a lock of its own.
+    file: Option<Mutex<File>>,
+    /// Bytes arrived, or none will any more.
+    grown: Condvar,
+    /// The newest reader is somewhere else, or cannot continue.
+    moved: Notify,
+}
+
+impl Recording {
+    fn lock(&self) -> MutexGuard<'_, BufferInner> {
+        self.inner.lock().unwrap()
+    }
+
+    fn fail(&self, error: String) {
+        let mut g = self.lock();
+        g.sealed = true;
+        g.error = Some(error);
+        drop(g);
+        self.grown.notify_all();
+    }
+}
+
 /// Writer side. Held by the network fetch task; cloneable so the task can
-/// pass it to helpers.
+/// pass it to helpers. A clone is another handle to the same audio.
 #[derive(Clone)]
 pub struct GrowingBuffer {
-    inner: Arc<(Mutex<BufferInner>, Condvar)>,
+    audio: Arc<Recording>,
 }
 
 impl Default for GrowingBuffer {
@@ -486,7 +567,7 @@ impl GrowingBuffer {
     /// How many buffers and readers share this audio.
     #[cfg(test)]
     pub(crate) fn owners(&self) -> usize {
-        Arc::strong_count(&self.inner)
+        Arc::strong_count(&self.audio)
     }
 
     pub fn new() -> Self {
@@ -496,23 +577,29 @@ impl GrowingBuffer {
     /// Announce the final length to the demuxer, without reserving any
     /// memory for the (possibly untrusted) stream length.
     pub fn with_capacity(cap: usize) -> Self {
+        Self::with(cap, None)
+    }
+
+    fn with(cap: usize, file: Option<File>) -> Self {
+        let inner = BufferInner {
+            chunks: BTreeMap::new(),
+            len: 0,
+            sealed: false,
+            error: None,
+            expected_size: (cap > 0).then_some(cap as u64),
+            pace: None,
+            reader: 0,
+            position: 0,
+            waiting: true,
+        };
+        let audio = Recording {
+            inner: Mutex::new(inner),
+            file: file.map(Mutex::new),
+            grown: Condvar::new(),
+            moved: Notify::new(),
+        };
         Self {
-            inner: Arc::new((
-                Mutex::new(BufferInner {
-                    chunks: BTreeMap::new(),
-                    len: 0,
-                    file: None,
-                    sealed: false,
-                    error: None,
-                    expected_size: (cap > 0).then_some(cap as u64),
-                    pace: None,
-                    reader: 0,
-                    position: 0,
-                    waiting: true,
-                    moved: Arc::default(),
-                }),
-                Condvar::new(),
-            )),
+            audio: Arc::new(audio),
         }
     }
 
@@ -528,34 +615,34 @@ impl GrowingBuffer {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
-        let buf = Self::with_capacity(len as usize);
+        let buf = Self::with(len as usize, Some(file));
         let mut g = buf.lock();
         (g.len, g.sealed) = (len, true);
-        g.file = Some(Arc::new(Mutex::new(file)));
         drop(g);
         Ok(buf)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BufferInner> {
-        self.inner.0.lock().unwrap()
+    fn lock(&self) -> MutexGuard<'_, BufferInner> {
+        self.audio.lock()
     }
 
     /// Wait until playback needs more audio. `None` once nothing is missing.
     async fn next_gap(&self) -> Option<Range<u64>> {
         loop {
-            let (gap, waiting, moved) = {
+            let (gap, waiting) = {
                 let g = self.lock();
                 let total = g.expected_size.filter(|&total| g.len < total)?;
-                (g.next_gap(total), g.waiting, g.moved.clone())
+                (g.next_gap(total), g.waiting)
             };
+            let moved = self.audio.moved.notified();
             match gap {
                 Some(gap) if waiting => return Some(gap),
                 Some(gap) => {
-                    if timeout(SETTLE, moved.notified()).await.is_err() {
+                    if timeout(SETTLE, moved).await.is_err() {
                         return Some(gap);
                     }
                 }
-                None => moved.notified().await,
+                None => moved.await,
             }
         }
     }
@@ -563,15 +650,14 @@ impl GrowingBuffer {
     /// Completes when the reader cannot continue and `gap` would not help it.
     async fn needs_other_than(&self, gap: &Range<u64>) {
         loop {
-            let moved = {
+            {
                 let g = self.lock();
                 if g.waiting && !gap.contains(&g.available_to(g.position)) {
                     return;
                 }
-                g.moved.clone()
-            };
+            }
             // notify_one stores a permit even when a read raced the await.
-            moved.notified().await;
+            self.audio.moved.notified().await;
         }
     }
 
@@ -597,23 +683,19 @@ impl GrowingBuffer {
             g.make_room();
         }
         drop(g);
-        self.inner.1.notify_all();
+        self.audio.grown.notify_all();
     }
 
     /// Mark the buffer complete. Any subsequent `read` past the current
     /// length returns `Ok(0)` (EOF) instead of waiting.
     pub fn seal(&self) {
         self.lock().sealed = true;
-        self.inner.1.notify_all();
+        self.audio.grown.notify_all();
     }
 
     /// Mark the buffer failed and sealed.
     pub fn fail(&self, msg: impl Into<String>) {
-        let mut g = self.lock();
-        g.sealed = true;
-        g.error = Some(msg.into());
-        drop(g);
-        self.inner.1.notify_all();
+        self.audio.fail(msg.into());
     }
 
     /// Check after the decoder drains, outside the real-time callback.
@@ -638,12 +720,11 @@ impl GrowingBuffer {
         let mut g = self.lock();
         g.reader += 1;
         g.waiting = false;
-        let (id, file) = (g.reader, g.file.clone());
+        let id = g.reader;
         drop(g);
-        self.inner.1.notify_all();
+        self.audio.grown.notify_all();
         GrowingReader {
-            inner: self.inner.clone(),
-            file,
+            audio: Arc::clone(&self.audio),
             id,
             origin: 0,
             pos: 0,
@@ -664,7 +745,7 @@ impl GrowingBuffer {
             if g.sealed || g.available_to(0) >= needed {
                 return Ok(());
             }
-            g = self.inner.1.wait(g).unwrap();
+            g = self.audio.grown.wait(g).unwrap();
         }
     }
 
@@ -683,8 +764,7 @@ impl GrowingBuffer {
 /// playback position and does not replace the original.
 #[derive(Clone)]
 pub struct GrowingReader {
-    inner: Arc<(Mutex<BufferInner>, Condvar)>,
-    file: Option<Arc<Mutex<File>>>,
+    audio: Arc<Recording>,
     id: u64,
     origin: u64,
     pos: u64,
@@ -695,13 +775,12 @@ impl GrowingReader {
     pub(crate) fn start_here(&mut self) {
         self.origin = self.pos;
     }
+}
 
-    /// The disk can take its time, so this does not hold the buffer's lock.
-    fn read_file(&self, file: &Mutex<File>, buf: &mut [u8]) -> io::Result<usize> {
-        let mut file = file.lock().unwrap();
-        file.seek(SeekFrom::Start(self.pos))?;
-        file.read(buf)
-    }
+fn read_file(file: &Mutex<File>, position: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut file = file.lock().unwrap();
+    file.seek(SeekFrom::Start(position))?;
+    file.read(buf)
 }
 
 impl Read for GrowingReader {
@@ -709,20 +788,17 @@ impl Read for GrowingReader {
         if buf.is_empty() {
             return Ok(0);
         }
-        if let Some(file) = &self.file {
-            let read = self.read_file(file, buf);
+        let audio = &*self.audio;
+        if let Some(file) = &audio.file {
+            let read = read_file(file, self.pos, buf);
             match &read {
                 Ok(n) => self.pos += *n as u64,
                 // The decoder stops here, but this is not the end of the song.
-                Err(e) => GrowingBuffer {
-                    inner: self.inner.clone(),
-                }
-                .fail(format!("read the audio file: {e}")),
+                Err(e) => audio.fail(format!("read the audio file: {e}")),
             }
             return read;
         }
-        let (lock, cv) = &*self.inner;
-        let mut g = lock.lock().unwrap();
+        let mut g = audio.lock();
         let mut needed = 1;
         loop {
             let end = g.available_to(self.pos);
@@ -736,7 +812,7 @@ impl Read for GrowingReader {
                 if g.reader == self.id {
                     g.position = self.pos;
                     g.waiting = false;
-                    g.moved.notify_one();
+                    audio.moved.notify_one();
                 }
                 return Ok(n);
             }
@@ -752,9 +828,9 @@ impl Read for GrowingReader {
             // could wait.
             g.position = self.pos;
             g.waiting = true;
-            g.moved.notify_one();
+            audio.moved.notify_one();
             needed = g.size(REFILL);
-            g = cv.wait(g).unwrap();
+            g = audio.grown.wait(g).unwrap();
         }
     }
 }
@@ -765,7 +841,7 @@ impl Seek for GrowingReader {
             SeekFrom::Start(p) => self.origin.checked_add(p),
             SeekFrom::Current(d) => self.pos.checked_add_signed(d),
             SeekFrom::End(d) => {
-                let g = self.inner.0.lock().unwrap();
+                let g = self.audio.lock();
                 g.expected_size.unwrap_or(g.len).checked_add_signed(d)
             }
         };
@@ -792,7 +868,7 @@ impl symphonia::core::io::MediaSource for GrowingReader {
         true
     }
     fn byte_len(&self) -> Option<u64> {
-        let g = self.inner.0.lock().unwrap();
+        let g = self.audio.lock();
         g.expected_size
             .or_else(|| {
                 // Fallback: if the stream is fully downloaded we know the
@@ -855,10 +931,10 @@ impl Target<'_> {
 }
 
 /// Fill a buffer. One for playback decides what it needs next.
-async fn transfer<F: Future<Output = Result<AudioStream>>>(
-    stream: AudioStream,
+async fn transfer<F: Future<Output = Result<Arc<AudioStream>>>>(
+    stream: Arc<AudioStream>,
     buffer: &GrowingBuffer,
-    renew: impl Fn(AudioStream, bool) -> F,
+    renew: impl Fn(Arc<AudioStream>, bool) -> F,
 ) -> Result<()> {
     let transfer = Transfer::new(stream, renew);
     let paced = buffer.lock().pace.is_some();
@@ -875,10 +951,10 @@ async fn transfer<F: Future<Output = Result<AudioStream>>>(
     result
 }
 
-async fn save<F: Future<Output = Result<AudioStream>>>(
-    stream: AudioStream,
+async fn save<F: Future<Output = Result<Arc<AudioStream>>>>(
+    stream: Arc<AudioStream>,
     file: tokio::fs::File,
-    renew: impl Fn(AudioStream, bool) -> F,
+    renew: impl Fn(Arc<AudioStream>, bool) -> F,
 ) -> Result<()> {
     let target = Target::File(file.into());
     Transfer::new(stream, renew).fetch_all(&target).await?;
@@ -891,17 +967,17 @@ async fn save<F: Future<Output = Result<AudioStream>>>(
 
 /// One remote file, possibly over several signed URLs.
 struct Transfer<R> {
-    stream: Mutex<AudioStream>,
+    stream: Mutex<Arc<AudioStream>>,
     renewal: tokio::sync::Mutex<()>,
     renew: R,
 }
 
 impl<R, F> Transfer<R>
 where
-    R: Fn(AudioStream, bool) -> F,
-    F: Future<Output = Result<AudioStream>>,
+    R: Fn(Arc<AudioStream>, bool) -> F,
+    F: Future<Output = Result<Arc<AudioStream>>>,
 {
-    fn new(stream: AudioStream, renew: R) -> Self {
+    fn new(stream: Arc<AudioStream>, renew: R) -> Self {
         Self {
             stream: Mutex::new(stream),
             renewal: tokio::sync::Mutex::new(()),
@@ -938,7 +1014,7 @@ where
         let mut progress = Instant::now();
         let (mut failures, mut refusals) = (0, 0);
         loop {
-            let stream = self.stream.lock().unwrap().clone();
+            let stream = Arc::clone(&self.stream.lock().unwrap());
             let start = range.start;
             let error = match fetch_range(&stream, &mut range, out).await {
                 Ok(()) => return Ok(()),
@@ -981,14 +1057,13 @@ where
     }
 
     /// Parallel ranges can all fail at once. One renewal serves them all.
-    async fn replace(&self, stale: AudioStream, refused: bool) -> Result<()> {
+    async fn replace(&self, stale: Arc<AudioStream>, refused: bool) -> Result<()> {
         let _renewal = self.renewal.lock().await;
         if self.stream.lock().unwrap().url != stale.url {
             return Ok(());
         }
-        let file = (stale.content_length, stale.mime.clone());
-        let fresh = (self.renew)(stale, refused).await?;
-        if (fresh.content_length, &fresh.mime) != (file.0, &file.1) {
+        let fresh = (self.renew)(Arc::clone(&stale), refused).await?;
+        if (fresh.content_length, &fresh.mime) != (stale.content_length, &stale.mime) {
             return Err(AudioUnavailable::Refused("the audio file changed".into()).into());
         }
         *self.stream.lock().unwrap() = fresh;
@@ -1036,22 +1111,9 @@ async fn fetch_range(
     Ok(())
 }
 
-// -------------------------------------------------------------------------
-// Top-level orchestrator.
-// -------------------------------------------------------------------------
-
-/// Prefer a local copy. A YouTube error is returned unchanged, including
-/// playability restrictions, so the UI can distinguish them from network errors.
-pub async fn resolve_best(yt: &YouTubeSource, track: &SavedTrack) -> Result<Playable> {
-    if LocalFileSource.can_resolve(track) {
-        return LocalFileSource.resolve(track);
-    }
-    Ok(Playable::Stream(yt.resolve_stream(track).await?))
-}
-
 #[cfg(test)]
-fn test_stream(url: String, content_length: u64) -> AudioStream {
-    AudioStream {
+fn test_stream(url: String, content_length: u64) -> Arc<AudioStream> {
+    Arc::new(AudioStream {
         url,
         content_length,
         bitrate: 128_000,
@@ -1059,7 +1121,7 @@ fn test_stream(url: String, content_length: u64) -> AudioStream {
         video_id: "video".into(),
         http: crate::http::client().unwrap(),
         session: None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1123,6 +1185,117 @@ mod resolution_tests {
         assert!(yt.url_cache.lock().unwrap().is_empty());
     }
 
+    /// A tunnel to a peer that never answers.
+    fn silent_tunnel() -> TunnelRoute {
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let profile = serde_json::json!({
+            "private_key": key, "peer_key": key,
+            "addresses": ["10.0.0.2"], "endpoints": ["127.0.0.1:9"],
+        });
+        TunnelRoute::new(serde_json::from_value(profile).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_tunnel_asks_what_this_address_is_not_told() {
+        use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        // What each of them gets, and who asked.
+        let [here, there] = [403, 200].map(|status| Arc::new(AtomicU16::new(status)));
+        let asked = Arc::new(Mutex::new(String::new()));
+        let (statuses, log) = ([&here, &there].map(Arc::clone), Arc::clone(&asked));
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"question") {
+                    assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let by_tunnel = request.contains("user-agent: tunnel");
+                *log.lock().unwrap() += if by_tunnel { "T" } else { "H" };
+                let status = statuses[usize::from(by_tunnel)].load(Relaxed);
+                let answer = format!("HTTP/1.1 {status} \r\ncontent-length: 0\r\n\r\n");
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let client = |name: &str| {
+            let builder = crate::http::builder().unwrap().pool_max_idle_per_host(0);
+            builder.user_agent(name).build().unwrap()
+        };
+        let questions = Questions {
+            http: client("here"),
+            tunnel: Arc::default(),
+            refused: Mutex::default(),
+        };
+        let ask = async || {
+            let question = questions.http.post(&url).body("question");
+            let answer = questions.ask(question.build().unwrap()).await;
+            let answer = answer.map(|answer| answer.status().as_u16());
+            (answer, std::mem::take(&mut *asked.lock().unwrap()))
+        };
+        let told = async |status: u16, by: &str| {
+            let (answer, asked) = ask().await;
+            assert_eq!((answer.unwrap(), &*asked), (status, by));
+        };
+        // Without a tunnel, this is all there is to say.
+        told(403, "H").await;
+        told(403, "H").await;
+        let tunnel = TunnelRoute {
+            open: OnceCell::from(OpenTunnel {
+                http: client("tunnel"),
+                yt: Innertube::new(client("tunnel")),
+                _tunnel: Tunnel::to_nowhere(),
+            }),
+            ..silent_tunnel()
+        };
+        *questions.tunnel.lock().unwrap() = Some(Arc::new(tunnel));
+        told(200, "HT").await;
+        told(200, "T").await;
+        // Another network may be welcome.
+        questions.refused.lock().unwrap().as_mut().unwrap().1 = Network::default();
+        told(200, "HT").await;
+        // The tunnel can get refused as well.
+        there.store(429, Relaxed);
+        for by in ["TH", "TH"] {
+            let (answer, asked) = ask().await;
+            let error = answer.unwrap_err();
+            let reason = error.downcast_ref();
+            assert!(matches!(reason, Some(AudioUnavailable::RateLimited(_))));
+            assert_eq!(asked, by);
+        }
+        here.store(200, Relaxed);
+        told(200, "TH").await;
+        // From now on, there is no reason for a detour.
+        there.store(200, Relaxed);
+        told(200, "H").await;
+        // Nor is there one for a question that has no answer.
+        here.store(404, Relaxed);
+        told(404, "H").await;
+        assert_eq!(*questions.refused.lock().unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nobody_waits_twice_for_a_tunnel_that_does_not_connect() {
+        let tunnel = silent_tunnel();
+        let start = tokio::time::Instant::now();
+        let once = async {
+            let error = tunnel.open().await.err().unwrap();
+            let reason = error.downcast_ref();
+            assert!(matches!(reason, Some(AudioUnavailable::TunnelDown)));
+            start.elapsed()
+        };
+        let took = once.await;
+        assert!(!took.is_zero());
+        let start = tokio::time::Instant::now();
+        // All parts of a search ask at the same time.
+        let all = (0..7).map(|_| tunnel.open());
+        let all = futures::future::join_all(all).await;
+        assert!(all.iter().all(Result::is_err));
+        assert_eq!(start.elapsed(), took);
+    }
+
     #[tokio::test]
     async fn a_rate_limit_covers_every_route_from_this_address() {
         let yt = youtube();
@@ -1143,17 +1316,7 @@ mod resolution_tests {
         }))
         .unwrap();
         let yt = youtube();
-        assert!(resolve_best(&yt, &legacy.into()).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn local_audio_needs_no_youtube_match() {
-        let mut track: SavedTrack = DzTrack::default().into();
-        let path = std::env::current_exe().unwrap();
-        track.local_path = Some(path.to_string_lossy().into_owned());
-        let yt = youtube();
-        let source = resolve_best(&yt, &track).await.unwrap();
-        assert!(matches!(source, Playable::File(p) if p == path));
+        assert!(yt.resolve_stream(&legacy.into()).await.is_err());
     }
 
     #[tokio::test]
@@ -1167,7 +1330,7 @@ mod resolution_tests {
         yt.video_cache
             .lock()
             .unwrap()
-            .insert(42, Arc::new(OnceCell::from("recording_A".to_string())));
+            .insert(42, Arc::new(OnceCell::from("recording_A".to_owned())));
         for id in ["recording_A", "recording_B"] {
             let url = format!("https://example.invalid/{id}");
             yt.url_cache
@@ -1398,11 +1561,11 @@ mod transfer_tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Requests::default();
-        let log = requests.clone();
+        let log = Arc::clone(&requests);
         let shared = Arc::new((file, reply));
         std::thread::spawn(move || {
             for socket in listener.incoming() {
-                let (shared, log) = (shared.clone(), log.clone());
+                let (shared, log) = (Arc::clone(&shared), Arc::clone(&log));
                 std::thread::spawn(move || {
                     let _ = answer(socket.unwrap(), &shared.0, &shared.1, &log);
                 });
@@ -1463,7 +1626,7 @@ mod transfer_tests {
         .collect()
     }
 
-    async fn no_renewal(_: AudioStream, _: bool) -> Result<AudioStream> {
+    async fn no_renewal(_: Arc<AudioStream>, _: bool) -> Result<Arc<AudioStream>> {
         panic!("the stream still works")
     }
 
@@ -1560,7 +1723,7 @@ mod transfer_tests {
             test_stream(format!("{url}/old"), total),
             &buffer,
             |stale, refused| {
-                renewals.lock().unwrap().push((stale.url, refused));
+                renewals.lock().unwrap().push((stale, refused));
                 let fresh = test_stream(format!("{url}/new"), total);
                 async { Ok(fresh) }
             },
@@ -1568,7 +1731,12 @@ mod transfer_tests {
         .await
         .unwrap();
         assert_eq!(content(&buffer), file);
-        assert_eq!(*renewals.lock().unwrap(), [(format!("{url}/old"), true)]);
+        let renewals = renewals.into_inner().unwrap();
+        let renewals: Vec<_> = renewals
+            .iter()
+            .map(|(s, refused)| (&s.url, *refused))
+            .collect();
+        assert_eq!(renewals, [(&format!("{url}/old"), true)]);
         let mut served: Vec<_> = requests
             .lock()
             .unwrap()

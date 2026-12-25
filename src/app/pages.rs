@@ -17,6 +17,8 @@ pub(super) struct Opened {
     page: Option<Page>,
     /// The whole description is on the screen.
     unfolded: bool,
+    /// The size of what is above the first shelf.
+    head: Vec2,
 }
 
 #[cfg(test)]
@@ -45,28 +47,33 @@ impl EsoundApp {
             name,
             page: None,
             unfolded: false,
+            head: Vec2::ZERO,
         };
         self.pages.insert(self.last_page, opened);
         self.engine.open(self.last_page, link);
         self.navigate(Screen::Page(self.last_page));
     }
 
-    /// Without a page, it did not load.
-    pub(super) fn install_page(&mut self, number: u64, page: Option<Page>) {
+    pub(super) fn install_page(&mut self, number: u64, page: anyhow::Result<Page>) {
         let screen = Screen::Page(number);
         // The listener may have left before it was here.
         if self.screen != screen && !self.back.contains(&screen) {
             return;
         }
-        if page.is_none() {
-            self.back.retain(|other| *other != screen);
-            if self.screen == screen {
-                self.go_back();
+        match page {
+            Ok(page) => {
+                if let Some(opened) = self.pages.get_mut(&number) {
+                    opened.page = Some(page);
+                }
             }
-            self.notify("Não foi possível abrir. Confira a conexão.");
-        }
-        if let Some(opened) = self.pages.get_mut(&number) {
-            opened.page = page;
+            Err(error) => {
+                self.back.retain(|other| *other != screen);
+                if self.screen == screen {
+                    self.go_back();
+                }
+                let refusal = self.refusal(&error);
+                self.notify(refusal.unwrap_or("Não foi possível abrir. Confira a conexão."));
+            }
         }
         self.forget_pages();
     }
@@ -90,20 +97,24 @@ impl EsoundApp {
     /// Put more entries into every list that ended like this.
     pub(super) fn install_more(&mut self, rest: &Rest, more: Option<(Vec<Item>, Option<Rest>)>) {
         let Some((items, next)) = more else {
-            self.awaited.insert(rest.token.clone(), Awaited::Failed);
+            self.awaited
+                .insert(Arc::clone(&rest.token), Awaited::Failed);
             return;
         };
         self.awaited.remove(&rest.token);
         let pages = self.pages.values_mut().filter_map(|p| p.page.as_mut());
         let shelves = pages.flat_map(|page| &mut page.shelves);
         let found = self.results.iter_mut().flat_map(|(_, shelves)| shelves);
-        for shelf in shelves.chain(found) {
-            if shelf.rest.as_ref() == Some(rest) {
-                shelf.items.extend(items.iter().cloned());
-                shelf.rest.clone_from(&next);
-                shelf.follow.advance(next.clone());
-            }
+        let ended_like_this = |shelf: &&mut Shelf| shelf.rest.as_ref() == Some(rest);
+        let mut lists: Vec<_> = shelves.chain(found).filter(ended_like_this).collect();
+        // Nearly always, it is only one.
+        let Some(last) = lists.pop() else {
+            return;
+        };
+        for other in lists {
+            other.go_on(items.clone(), next.clone());
         }
+        last.go_on(items, next);
     }
 
     /// The name of a page that does not show it by itself.
@@ -135,7 +146,7 @@ impl EsoundApp {
         };
         let action = self.page(ui, ("page", number), |me, ui| {
             let above = me.page_head(ui, number, &page);
-            let below = me.shelves(ui, &page.shelves, &page.common, place);
+            let below = me.shelves(ui, &page.shelves, Some(&page.common), place);
             above.or(below)
         });
         if let Some(opened) = self.pages.get_mut(&number) {
@@ -144,7 +155,32 @@ impl EsoundApp {
         action
     }
 
+    /// What is above the first shelf. It has long texts, so it only takes its
+    /// place while it is out of sight.
     fn page_head(&mut self, ui: &mut egui::Ui, number: u64, page: &Page) -> Option<Action> {
+        let start = ui.cursor().min;
+        let width = ui.available_width();
+        let known = self.pages.get(&number).map(|opened| opened.head);
+        if let Some(size) = known.filter(|size| size.x == width)
+            && !ui.is_rect_visible(Rect::from_min_size(start, size))
+        {
+            // As many as the child below.
+            ui.skip_ahead_auto_ids(1);
+            ui.add_space(size.y);
+            return None;
+        }
+        let place = UiBuilder::new().max_rect(ui.available_rect_before_wrap());
+        let mut head = ui.new_child(place);
+        let action = self.whole_page_head(&mut head, number, page);
+        let height = head.cursor().top() - start.y;
+        ui.add_space(height);
+        if let Some(opened) = self.pages.get_mut(&number) {
+            opened.head = vec2(width, height);
+        }
+        action
+    }
+
+    fn whole_page_head(&mut self, ui: &mut egui::Ui, number: u64, page: &Page) -> Option<Action> {
         let is_wide = matches!(&page.picture, Some((_, Shape::Wide)));
         let mut action = None;
         if is_wide {
@@ -175,19 +211,18 @@ impl EsoundApp {
             return;
         }
         let picture = page.picture.as_ref().map(|(picture, _)| &**picture);
-        self.paint_cover(ui, picture, rect, 14);
+        self.paint_cover(ui, picture, rect, 14, Fit::Fill);
         let shade = rect.with_min_y(rect.center().y - 10.0);
         now_playing::gradient(ui.painter(), shade, Color32::TRANSPARENT, theme::BG);
         let text = rect.shrink2(vec2(4.0, 6.0));
-        let subtitle = RichText::new(&page.subtitle).size(14.0);
         let height = if page.subtitle.is_empty() { 44.0 } else { 62.0 };
         Self::metadata(
             ui,
             text.with_min_y(text.bottom() - height),
             Align::Min,
-            RichText::new(&page.title).font(theme::bold(32.0)),
+            plain(&page.title, theme::bold(32.0), theme::TEXT),
             1,
-            subtitle.color(theme::TEXT_DIM),
+            plain(&page.subtitle, FontId::proportional(14.0), theme::TEXT_DIM),
         );
     }
 
@@ -195,21 +230,20 @@ impl EsoundApp {
     fn portrait(&mut self, ui: &mut egui::Ui, page: &Page) -> Option<Action> {
         let mut action = None;
         ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = 5.0;
             let side = (ui.available_width() * 0.50).clamp(126.0, 208.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
             if let Some((picture, shape)) = &page.picture {
-                let radius = if *shape == Shape::Round {
-                    side / 2.0
-                } else {
-                    14.0
+                let (radius, fit) = match shape {
+                    Shape::Round => ((side / 2.0) as u8, Fit::Fill),
+                    Shape::Square | Shape::Wide => (14, Fit::Whole),
                 };
-                self.paint_cover(ui, Some(picture), rect, radius as u8);
+                self.paint_cover(ui, Some(picture), rect, radius, fit);
             }
-            ui.add_space(7.0);
+            gap(ui, 12.0);
             ui.label(RichText::new(&page.title).font(theme::bold(21.0)));
             action = Self::makers(ui, page);
             if !page.subtitle.is_empty() {
+                gap(ui, 5.0);
                 let subtitle = RichText::new(&page.subtitle).size(14.0);
                 ui.label(subtitle.color(theme::TEXT_DIM));
             }
@@ -227,8 +261,7 @@ impl EsoundApp {
                     .layout_no_wrap(name.clone(), font.clone(), Color32::PLACEHOLDER);
             (name, link, galley)
         });
-        let names: Vec<_> = names.collect();
-        let mut names = &names[..];
+        let mut names: Vec<_> = names.collect();
         while !names.is_empty() {
             // As many as fit on a line, but at least one.
             let mut width = names[0].2.size().x;
@@ -239,20 +272,19 @@ impl EsoundApp {
                 width += name.size().x;
                 count += 1;
             }
-            let (line, rest) = names.split_at(count);
-            names = rest;
+            gap(ui, 5.0);
             let (rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
             let mut left = rect.left();
-            for (name, link, galley) in line {
+            for (name, link, galley) in names.drain(..count) {
                 let size = vec2(galley.size().x, rect.height());
                 let rect = Rect::from_min_size(pos2(left, rect.top()), size);
                 left = rect.right();
                 let mut color = theme::TEXT_DIM;
                 if let Some(link) = link {
-                    let id = ui.scope_id().with(("maker", *name));
+                    let id = ui.scope_id().with(("maker", name));
                     let button = ui.interact(rect.expand2(vec2(4.0, 6.0)), id, Sense::click());
                     button.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), *name)
+                        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
                     });
                     color = theme::TEXT;
                     let button = button.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -260,11 +292,11 @@ impl EsoundApp {
                         color = theme::ACCENT;
                     }
                     if button.clicked() {
-                        action = Some(Action::Open(link.clone(), (*name).clone()));
+                        action = Some(Action::Open(link.clone(), name.clone()));
                     }
                 }
                 let place = Align2::LEFT_CENTER.anchor_size(rect.left_center(), galley.size());
-                ui.painter().galley(place.min, galley.clone(), color);
+                ui.painter().galley(place.min, galley, color);
             }
         }
         action
@@ -280,35 +312,33 @@ impl EsoundApp {
         let followed = page.link.as_ref().filter(|link| link.kind.goes_on());
         const PLAY: f32 = 128.0;
         const FOLLOW: f32 = 132.0;
-        let gap = 10.0;
+        const GAP: f32 = 10.0;
         let mut width = 0.0;
         for part in [first.map(|_| PLAY), followed.map(|_| FOLLOW)] {
-            width += part.map_or(0.0, |part| part + gap);
+            width += part.map_or(0.0, |part| part + GAP);
         }
         if width == 0.0 {
             return None;
         }
         let line = vec2(ui.available_width(), 44.0);
         let (line, _) = ui.allocate_exact_size(line, Sense::hover());
-        let row =
-            Align2([align, Align::Center]).align_size_within_rect(vec2(width - gap, 44.0), line);
-        let layout = egui::Layout::left_to_right(Align::Center);
-        let ui = &mut ui.new_child(UiBuilder::new().max_rect(row).layout(layout));
-        ui.spacing_mut().item_spacing.x = gap;
+        let mut free =
+            Align2([align, Align::Center]).align_size_within_rect(vec2(width - GAP, 44.0), line);
         let mut action = None;
-        let button = |ui: &mut egui::Ui, width, icon, label, color, fill| {
-            let text = RichText::new(format!("{icon}  {label}"));
-            let text = text.font(theme::bold(15.0)).color(color);
-            let button = egui::Button::new(text).fill(fill).corner_radius(22);
-            let button = ui.add_sized([width, 44.0], button);
+        let mut button = |id: &str, width, icon, label, color, fill| {
+            let place = free.with_max_x(free.left() + width);
+            free.min.x = place.right() + GAP;
+            let button = ui.interact(place, ui.make_persistent_id(id), Sense::click());
+            let text = plain(format!("{icon}  {label}"), theme::bold(15.0), color);
+            Self::button_text(ui, &button, ui.painter().layout_job(text), 22, fill);
             button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
             button.clicked()
         };
         if let Some(shelf) = first
-            && button(ui, PLAY, icons::PLAY, "Tocar", theme::BG, theme::ACCENT)
+            && button("play", PLAY, icons::PLAY, "Tocar", theme::BG, theme::ACCENT)
         {
             action = Some(Action::Play {
-                tracks: shelf.tracks().cloned().collect(),
+                tracks: shelf.tracks().map(Arc::clone).collect(),
                 index: 0,
                 follow: shelf.follow.clone(),
                 source: page.title.clone(),
@@ -320,7 +350,7 @@ impl EsoundApp {
             } else {
                 (icons::PLUS, "Seguir", theme::TEXT)
             };
-            if button(ui, FOLLOW, icon, label, color, theme::BG_ELEV) {
+            if button("follow", FOLLOW, icon, label, color, theme::BG_ELEV) {
                 self.toggle_followed(page, link);
             }
         }

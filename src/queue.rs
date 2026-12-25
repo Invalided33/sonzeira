@@ -1,23 +1,25 @@
 //! What plays next.
 //!
-//! The UI, notification and decoder all advance the same queue.
+//! The UI, notification and decoder all advance the same queue. The UI also
+//! draws it. For that, it gets a copy in every frame, which shares all there is
+//! and only counts references.
 use crate::models::{Follow, Kind, Rest, SavedTrack};
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone, Default)]
 pub struct QueueSnapshot {
-    pub tracks: Arc<[SavedTrack]>,
+    pub tracks: Arc<Vec<Arc<SavedTrack>>>,
     pub pos: usize,
     /// Where more of them come from.
     pub follow: Follow,
     pub fetching: bool,
     /// Taken out by the listener. They must not come back by themselves.
-    removed: Arc<Vec<SavedTrack>>,
+    removed: Arc<Vec<Arc<SavedTrack>>>,
     /// The track that the ones being fetched come after.
     seed: u64,
     /// The last track known of the playlist that the queue follows. It may be
     /// gone from the queue, and others may have been put after it.
-    end: Option<SavedTrack>,
+    end: Option<Arc<SavedTrack>>,
     generation: u64,
     advance_pending: bool,
 }
@@ -25,7 +27,7 @@ pub struct QueueSnapshot {
 /// Look for tracks that come after another one.
 pub struct Request {
     pub generation: u64,
-    pub seed: SavedTrack,
+    pub seed: Arc<SavedTrack>,
     pub follow: Follow,
 }
 
@@ -34,13 +36,13 @@ pub struct Request {
 pub struct Found {
     /// The video that the seed turned out to be.
     pub video: Option<String>,
-    pub tracks: Vec<SavedTrack>,
+    pub tracks: Vec<Arc<SavedTrack>>,
     /// Where the page goes on after them.
     pub rest: Option<Rest>,
 }
 
 impl QueueSnapshot {
-    pub fn replace(&mut self, mut tracks: Vec<SavedTrack>, pos: usize, follow: Follow) {
+    pub fn replace(&mut self, mut tracks: Vec<Arc<SavedTrack>>, pos: usize, follow: Follow) {
         let mut pos = pos.min(tracks.len().saturating_sub(1));
         // A search page is a catalog of alternatives, never a playlist.
         if follow == Follow::Radio && !tracks.is_empty() {
@@ -49,7 +51,7 @@ impl QueueSnapshot {
         }
         *self = Self {
             generation: self.generation.wrapping_add(1),
-            end: tracks.last().cloned(),
+            end: tracks.last().map(Arc::clone),
             tracks: tracks.into(),
             pos,
             follow,
@@ -62,17 +64,17 @@ impl QueueSnapshot {
         self.next().is_some() || self.follow != Follow::Nothing
     }
 
-    pub fn current(&self) -> Option<&SavedTrack> {
+    pub fn current(&self) -> Option<&Arc<SavedTrack>> {
         self.tracks.get(self.pos)
     }
 
-    pub fn next(&self) -> Option<&SavedTrack> {
+    pub fn next(&self) -> Option<&Arc<SavedTrack>> {
         self.tracks.get(self.pos + 1)
     }
 
     /// Continue with a track chosen further down the queue.
-    pub fn jump(&mut self, index: usize) -> Option<SavedTrack> {
-        let track = self.tracks.get(index)?.clone();
+    pub fn jump(&mut self, index: usize) -> Option<Arc<SavedTrack>> {
+        let track = Arc::clone(self.tracks.get(index)?);
         self.pos = index;
         self.advance_pending = false;
         Some(track)
@@ -80,29 +82,27 @@ impl QueueSnapshot {
 
     /// Put a track right after the current one. If it was going to play
     /// later, it moves up.
-    pub fn play_next(&mut self, track: SavedTrack) {
+    pub fn play_next(&mut self, track: Arc<SavedTrack>) {
         let next = self.pos + 1;
-        let mut tracks = self.tracks.to_vec();
+        let tracks = Arc::make_mut(&mut self.tracks);
         if let Some(later) = tracks.iter().skip(next).position(|t| t.id == track.id) {
             tracks.remove(next + later);
         }
         tracks.insert(next.min(tracks.len()), track);
-        self.tracks = tracks.into();
     }
 
     /// Take out a track that has not played yet.
     pub fn remove(&mut self, index: usize) {
         if index > self.pos && index < self.tracks.len() {
-            let mut tracks = self.tracks.to_vec();
-            Arc::make_mut(&mut self.removed).push(tracks.remove(index));
-            self.tracks = tracks.into();
+            let track = Arc::make_mut(&mut self.tracks).remove(index);
+            Arc::make_mut(&mut self.removed).push(track);
         }
     }
 
     /// At the end of the queue a previous refill may have failed, or
     /// contained only duplicates. Retry on Next (or EOF), never in a loop.
     /// Mark the request in flight before step so it remembers the advance.
-    pub fn request_step(&mut self, forward: bool) -> (Option<SavedTrack>, Option<Request>) {
+    pub fn request_step(&mut self, forward: bool) -> (Option<Arc<SavedTrack>>, Option<Request>) {
         let refill = if forward && self.next().is_none() {
             self.request_more()
         } else {
@@ -111,7 +111,7 @@ impl QueueSnapshot {
         (self.step(forward), refill)
     }
 
-    pub fn step(&mut self, forward: bool) -> Option<SavedTrack> {
+    pub fn step(&mut self, forward: bool) -> Option<Arc<SavedTrack>> {
         self.advance_pending = false;
         if forward {
             if self.next().is_none() {
@@ -122,7 +122,7 @@ impl QueueSnapshot {
         } else {
             self.pos = self.pos.checked_sub(1)?;
         }
-        self.current().cloned()
+        self.current().map(Arc::clone)
     }
 
     /// Refill the queue when fewer than three tracks are left. A radio goes on
@@ -133,57 +133,67 @@ impl QueueSnapshot {
         }
         let seed = match self.follow {
             Follow::Nothing => return None,
-            Follow::List(_) | Follow::Page { .. } => self.end.clone()?,
-            Follow::Radio => self.tracks.last()?.clone(),
+            Follow::List(_) | Follow::Page { .. } => self.end.as_ref()?,
+            Follow::Radio => self.tracks.last()?,
         };
         self.fetching = true;
         self.seed = seed.id;
         Some(Request {
             generation: self.generation,
-            seed,
+            seed: Arc::clone(seed),
             follow: self.follow.clone(),
         })
     }
 
     /// Add what has been found, or nothing if the search failed. Returns the
     /// track to go on with, if the queue was waiting for one.
-    pub fn complete(&mut self, generation: u64, found: Option<Found>) -> Option<SavedTrack> {
+    pub fn complete(&mut self, generation: u64, found: Option<Found>) -> Option<Arc<SavedTrack>> {
         if generation != self.generation || !self.fetching {
             return None;
         }
         self.fetching = false;
         let advance = std::mem::take(&mut self.advance_pending);
-        let found = found?;
-        let mut tracks = self.tracks.to_vec();
-        if found.video.is_some()
+        let Found {
+            video,
+            tracks: found,
+            rest,
+        } = found?;
+        let tracks = Arc::make_mut(&mut self.tracks);
+        // Most of them had it from the start.
+        if video.is_some()
             && let Some(track) = tracks.iter_mut().find(|t| t.id == self.seed)
+            && track.youtube_id != video
         {
-            track.youtube_id = found.video;
+            Arc::make_mut(track).youtube_id = video;
         }
-        let last = found.tracks.last();
+        let last = found.last();
         if let Follow::Page { .. } = self.follow {
-            self.follow.advance(found.rest);
+            self.follow.advance(rest.as_ref());
         } else if last.is_none_or(|last| last.id == self.seed) {
             // That was all of it.
             self.follow = Follow::Nothing;
         }
-        self.end = last.cloned().or(self.end.take());
-        let known = || tracks.iter().chain(self.removed.iter());
-        let mut ids: HashSet<_> = known().filter_map(|t| t.youtube_id.clone()).collect();
-        let mut titles: HashSet<_> = known().map(|t| t.title.trim().to_lowercase()).collect();
-        for item in found.tracks {
-            // A radio of songs has other uploads and covers with the same
-            // title, including the original search hit. Episodes and the songs
-            // of a playlist are all wanted. Keep the provider's order.
-            let is_new = |id: &String| ids.insert(id.clone());
-            let of_radio = self.follow == Follow::Radio && item.kind != Kind::Episode;
-            if item.youtube_id.as_ref().is_some_and(is_new)
-                && (titles.insert(item.title.trim().to_lowercase()) || !of_radio)
-            {
-                tracks.push(item);
-            }
+        if let Some(last) = last {
+            self.end = Some(Arc::clone(last));
         }
-        self.tracks = tracks.into();
+        // A radio of songs has other uploads and covers with the same title,
+        // including the original search hit. Episodes and the songs of a
+        // playlist are all wanted. Keep the provider's order.
+        let radio = self.follow == Follow::Radio;
+        let title = |track: &SavedTrack| track.title.trim().to_lowercase();
+        let known = || tracks.iter().chain(self.removed.iter());
+        let mut ids: HashSet<_> = known().filter_map(|t| t.youtube_id.as_deref()).collect();
+        let mut titles = HashSet::new();
+        if radio {
+            titles.extend(known().map(|t| title(t)));
+        }
+        let new = found.iter().filter(|track| {
+            let id = track.youtube_id.as_deref();
+            id.is_some_and(|id| ids.insert(id))
+                && (!radio || titles.insert(title(track)) || track.kind == Kind::Episode)
+        });
+        let new: Vec<_> = new.map(Arc::clone).collect();
+        tracks.extend(new);
         if advance { self.step(true) } else { None }
     }
 }
@@ -192,17 +202,17 @@ impl QueueSnapshot {
 mod tests {
     use super::*;
     use crate::models::video_key;
-    fn rec(title: &str, artist: &str, id: &str) -> SavedTrack {
-        SavedTrack {
+    fn rec(title: &str, artist: &str, id: &str) -> Arc<SavedTrack> {
+        Arc::new(SavedTrack {
             id: video_key(id),
             title: title.into(),
             artist: artist.into(),
             youtube_id: Some(id.into()),
             duration: 200,
             ..Default::default()
-        }
+        })
     }
-    fn search() -> Vec<SavedTrack> {
+    fn search() -> Vec<Arc<SavedTrack>> {
         vec![
             rec("Blinding Lights", "The Weeknd", "J7p4bzqLvCw"),
             rec("Blinding Lights", "Loi", "abcdefghijk"),
@@ -212,8 +222,8 @@ mod tests {
     fn answer(
         q: &mut QueueSnapshot,
         request: &Request,
-        items: Vec<SavedTrack>,
-    ) -> Option<SavedTrack> {
+        items: Vec<Arc<SavedTrack>>,
+    ) -> Option<Arc<SavedTrack>> {
         let video = request.seed.youtube_id.clone();
         let found = Found {
             video: video.or(Some("foundvideo0".into())),
@@ -286,11 +296,9 @@ mod tests {
         q.replace(search(), 0, Follow::Radio);
         let request = q.request_more().unwrap();
         // The queue changes while its recommendations are on the way.
-        let chosen = SavedTrack {
-            youtube_id: None,
-            ..rec("Evidências", "Chitãozinho & Xororó", "abcdefghij0")
-        };
-        q.play_next(chosen.clone());
+        let mut chosen = rec("Evidências", "Chitãozinho & Xororó", "abcdefghij0");
+        Arc::make_mut(&mut chosen).youtube_id = None;
+        q.play_next(Arc::clone(&chosen));
         answer(
             &mut q,
             &request,
@@ -301,7 +309,7 @@ mod tests {
         );
         assert_eq!(q.tracks[0].youtube_id, request.seed.youtube_id);
         assert_eq!(q.next(), Some(&chosen), "not the recording of the seed");
-        q.play_next(q.tracks[3].clone());
+        q.play_next(Arc::clone(&q.tracks[3]));
         let titles: Vec<_> = q.tracks.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(
             titles,
@@ -417,10 +425,11 @@ mod tests {
 
     #[test]
     fn a_playlist_goes_on_to_its_end() {
-        let episode = |i: u32| SavedTrack {
-            kind: Kind::Episode,
+        let episode = |i: u32| {
             // Some have the same name every week.
-            ..rec("Notícias da semana", "Podcast", &format!("{i:011}"))
+            let mut episode = rec("Notícias da semana", "Podcast", &format!("{i:011}"));
+            Arc::make_mut(&mut episode).kind = Kind::Episode;
+            episode
         };
         let episodes = |range: std::ops::Range<u32>| range.map(episode).collect::<Vec<_>>();
         let list = Follow::List("PLepisodes".into());
@@ -461,7 +470,7 @@ mod tests {
         };
         let page = |token| Follow::Page {
             rest: rest(token),
-            common: Box::default(),
+            common: Arc::default(),
         };
         let mut q = QueueSnapshot::default();
         q.replace(episodes(1..21), 19, page("a"));

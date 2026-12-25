@@ -20,6 +20,8 @@
 //! hosting audio focus, and a MediaSession callback for shade controls.
 
 use crate::models::SavedTrack;
+use std::sync::Arc;
+use std::time::Duration;
 
 // ------------------------------------------------------------------------
 // Cross-platform types + facade
@@ -45,16 +47,15 @@ pub enum MediaEvent {
 /// `BitmapFactory.decodeByteArray` so it can be handed to both
 /// `MediaMetadata.putBitmap(METADATA_KEY_ALBUM_ART, _)` for the lock
 /// screen and `Notification.Builder.setLargeIcon(_)` for the shade.
+///
+/// A clone shares the track and the picture.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
-    pub title: String,
-    pub artist: String,
-    pub album: Option<String>,
+    pub track: Arc<SavedTrack>,
     pub duration_ms: u64,
     pub position_ms: u64,
     pub playing: bool,
-    /// Raw cover image bytes (PNG/JPEG). `Bytes` so cloning the
-    /// snapshot stays cheap even when we hit the dedup path.
+    /// Raw cover image bytes (PNG/JPEG).
     pub cover_bytes: Option<bytes::Bytes>,
 }
 
@@ -69,25 +70,17 @@ impl Eq for Snapshot {}
 
 impl Snapshot {
     fn same_metadata(&self, other: &Self) -> bool {
-        self.title == other.title
-            && self.artist == other.artist
-            && self.album == other.album
+        let (a, b) = (&self.track, &other.track);
+        (&a.title, &a.artist, &a.album) == (&b.title, &b.artist, &b.album)
             && self.duration_ms == other.duration_ms
             // Compare shared backing storage without scanning the artwork.
             && self.cover_bytes.as_ref().map(|b| (b.as_ptr(), b.len()))
                 == other.cover_bytes.as_ref().map(|b| (b.as_ptr(), b.len()))
     }
 
-    pub fn from_track(track: &SavedTrack, position: std::time::Duration, playing: bool) -> Self {
-        let album = if track.album.is_empty() {
-            None
-        } else {
-            Some(track.album.clone())
-        };
+    pub fn new(track: &Arc<SavedTrack>, position: Duration, playing: bool) -> Self {
         Self {
-            title: track.title.clone(),
-            artist: track.artist.clone(),
-            album,
+            track: Arc::clone(track),
             duration_ms: (track.duration.max(1) as u64) * 1000,
             position_ms: position.as_millis() as u64,
             playing,

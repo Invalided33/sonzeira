@@ -12,6 +12,11 @@
 //! line mentions it, so one line here is enough — no manifest edits or
 //! extra copy steps needed.
 
+#![deny(clippy::redundant_clone)]
+#![deny(clippy::clone_on_copy)]
+#![warn(clippy::clone_on_ref_ptr)]
+#![warn(clippy::unnecessary_to_owned)]
+
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "android" {

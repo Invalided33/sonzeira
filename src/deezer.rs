@@ -7,6 +7,7 @@
 
 use crate::models::*;
 use anyhow::{Context, Result};
+use std::sync::Arc;
 
 pub const BASE: &str = "https://api.deezer.com";
 
@@ -46,7 +47,7 @@ fn live_track_base(track: &SavedTrack) -> Option<&str> {
 
 /// Swap only alternate recordings of the same song. Moving every concert
 /// to the bottom of search would bury exact matches behind unrelated hits.
-fn prefer_studio_versions(tracks: &mut [SavedTrack], query: &str) {
+fn prefer_studio_versions(tracks: &mut [Arc<SavedTrack>], query: &str) {
     if live_base(query).is_some() {
         return;
     }
@@ -54,7 +55,7 @@ fn prefer_studio_versions(tracks: &mut [SavedTrack], query: &str) {
         let Some(base) = live_track_base(&tracks[i]) else {
             continue;
         };
-        let same_song = |other: &SavedTrack| {
+        let same_song = |other: &Arc<SavedTrack>| {
             other.artist_id == tracks[i].artist_id
                 && other.artist == tracks[i].artist
                 && other.title.eq_ignore_ascii_case(base)
@@ -66,8 +67,12 @@ fn prefer_studio_versions(tracks: &mut [SavedTrack], query: &str) {
     }
 }
 
+fn saved(tracks: DzList<DzTrack>) -> Vec<Arc<SavedTrack>> {
+    let tracks = tracks.data.into_iter().map(SavedTrack::from);
+    tracks.map(Arc::new).collect()
+}
+
 /// Thin wrapper around a shared [`reqwest::Client`].
-#[derive(Clone)]
 pub struct Deezer {
     http: reqwest::Client,
     base: String,
@@ -117,7 +122,7 @@ impl Deezer {
             (Err(e), Err(_)) => return Err(e),
             (tracks, albums) => (tracks.unwrap_or_default(), albums.unwrap_or_default()),
         };
-        let mut tracks: Vec<_> = tracks.data.into_iter().map(SavedTrack::from).collect();
+        let mut tracks = saved(tracks);
         prefer_studio_versions(&mut tracks, q);
         let albums: Vec<_> = albums.data.into_iter().map(Card::from).collect();
         let albums = (!albums.is_empty()).then(|| Shelf::of_cards("", Layout::Grid, albums));
@@ -129,14 +134,9 @@ impl Deezer {
     }
 
     /// Top chart tracks (the "home / trending" feed).
-    pub async fn chart_tracks(&self) -> Result<Vec<SavedTrack>> {
+    pub async fn chart_tracks(&self) -> Result<Vec<Arc<SavedTrack>>> {
         let chart: DzChart = self.get_json("/chart", &[("limit", "50")]).await?;
-        let mut tracks: Vec<_> = chart
-            .tracks
-            .data
-            .into_iter()
-            .map(SavedTrack::from)
-            .collect();
+        let mut tracks = saved(chart.tracks);
         // The home feed is unnumbered. Preserve chart order within each
         // group and keep every track accessible, including live releases.
         tracks.sort_by_cached_key(|track| live_track_base(track).is_some());
@@ -166,7 +166,6 @@ impl Deezer {
     /// Full album with its track list.
     pub async fn album(&self, id: u64) -> Result<Page> {
         let mut a: DzAlbum = self.get_json(&format!("/album/{id}"), &[]).await?;
-        let card = Card::from(a.clone());
         let mut tracks = a.tracks.take().unwrap_or_default().data;
         // The album itself only comes with the first few.
         let count = a.nb_tracks.unwrap_or_default();
@@ -176,30 +175,26 @@ impl Deezer {
             let list: DzList<DzTrack> = list.context("the whole album")?;
             tracks = list.data;
         }
-        let tracks: Vec<_> = tracks
-            .into_iter()
-            .map(|mut t| {
-                // Album sub-tracks omit the album block; backfill it.
-                if t.album.is_none() {
-                    t.album = Some(DzAlbum {
-                        id: a.id,
-                        title: a.title.clone(),
-                        cover_medium: a.cover_medium.clone(),
-                        cover_big: a.cover_big.clone(),
-                        cover: a.cover.clone(),
-                        ..Default::default()
-                    });
-                }
-                SavedTrack::from(t)
-            })
-            .collect();
-        // The artist's page is on YouTube Music, which any of the songs finds.
-        let song = tracks.first().cloned();
-        let artist = song.map(|song| Link::Maker(Box::new(song)));
         let year = a.release_date.as_deref().and_then(|date| date.get(..4));
+        let year = year.unwrap_or_default().to_owned();
+        let (album_id, card) = (a.id, Card::from(a));
+        let track = |t: DzTrack| {
+            let alone = t.album.is_none();
+            let mut track = SavedTrack::from(t);
+            // The tracks of an album do not name it.
+            if alone {
+                track.album_id = album_id;
+                track.album.clone_from(&card.title);
+                track.cover.clone_from(&card.cover);
+            }
+            Arc::new(track)
+        };
+        let tracks: Vec<_> = tracks.into_iter().map(track).collect();
+        // The artist's page is on YouTube Music, which any of the songs finds.
+        let artist = tracks.first().map(|song| Link::Maker(Arc::clone(song)));
         Ok(Page {
             title: card.title,
-            subtitle: year.unwrap_or_default().to_owned(),
+            subtitle: year,
             picture: card.cover.map(|cover| (cover, Shape::Square)),
             by: vec![(card.subtitle, artist)],
             shelves: vec![Shelf::of_tracks("", tracks, Follow::Nothing)],
@@ -233,7 +228,8 @@ mod tests {
             track(2, "Outro", "Canção"),
             track(3, "Artista", "Outra faixa"),
             track(4, "Artista", "Canção"),
-        ];
+        ]
+        .map(Arc::new);
         prefer_studio_versions(&mut tracks, "canção ao vivo");
         assert_eq!(tracks[0].id, 1);
         prefer_studio_versions(&mut tracks, "canção");

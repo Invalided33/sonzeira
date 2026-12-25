@@ -454,7 +454,7 @@ fn run_output(remote: PlayerRemote, commands: mpsc::Receiver<Command>, finished:
 
 pub struct Player {
     remote: PlayerRemote,
-    pub current: Option<SavedTrack>,
+    pub current: Option<Arc<SavedTrack>>,
     pub volume: f32,
     pub total: Option<Duration>,
 }

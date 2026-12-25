@@ -6,12 +6,14 @@ use super::*;
 use crate::cover::Cover;
 use crate::lyrics::Lyrics;
 use egui::{Event, Pos2, vec2};
+use std::alloc::{GlobalAlloc, System};
+use std::cell::Cell;
 
 const TOTAL: Duration = Duration::from_secs(200);
 
-pub(super) fn playback(track: &SavedTrack, position: Duration) -> Option<Playback> {
+pub(super) fn playback(track: &Arc<SavedTrack>, position: Duration) -> Option<Playback> {
     Some(Playback {
-        track: track.clone(),
+        track: Arc::clone(track),
         position,
         total: TOTAL,
         paused: false,
@@ -35,6 +37,10 @@ fn track(id: u64) -> SavedTrack {
     }
 }
 
+fn tracks(ids: std::ops::RangeInclusive<u64>) -> Vec<Arc<SavedTrack>> {
+    ids.map(track).map(Arc::new).collect()
+}
+
 fn episode(id: u64) -> SavedTrack {
     SavedTrack {
         title: format!("Episódio {id}, com um título que precisa de duas linhas inteiras"),
@@ -50,11 +56,16 @@ struct Device {
     ctx: egui::Context,
     app: EsoundApp,
     size: Vec2,
+    full_screen: bool,
     time: f64,
     /// Name and place of everything on the screen.
     widgets: Vec<(String, Rect)>,
     /// Each text and icon, where it is painted, and what cuts it off.
     texts: Vec<(String, Rect, Rect)>,
+    /// The colors that a text begins with.
+    colors: HashMap<String, HashSet<Color32>>,
+    /// Each picture, what can be seen of it from 0 to 1, and where.
+    pictures: Vec<(egui::TextureId, Rect, Rect)>,
 }
 
 /// Entries that nobody has to load a picture for.
@@ -91,13 +102,12 @@ impl Device {
         let mut app = EsoundApp::with(&ctx, engine, store, None);
         app.lib = Library::default();
         let releases = Shelf::of_cards("Lançamentos", Layout::Sideways, cards(1..=24));
-        let chart = Shelf::of_tracks("Em alta", (1..=30).map(track).collect(), Follow::Radio);
+        let chart = Shelf::of_tracks("Em alta", tracks(1..=30), Follow::Radio);
         app.home = vec![
             (HomePart::Releases, Ok(releases)),
             (HomePart::Chart, Ok(chart)),
         ];
-        let queue = (1..=6).map(track).collect();
-        app.engine.set_queue(queue, 2, Follow::Nothing);
+        app.engine.set_queue(tracks(1..=6), 2, Follow::Nothing);
         app.fake_position = Some(Duration::from_secs(12));
         let lyrics = (0..20).map(|i| format!("[00:{:02}.00] Verso {i}\n", i * 3));
         for id in 1..=6 {
@@ -109,9 +119,12 @@ impl Device {
             ctx,
             app,
             size,
+            full_screen: false,
             time: 0.0,
             widgets: Vec::new(),
             texts: Vec::new(),
+            colors: HashMap::new(),
+            pictures: Vec::new(),
         };
         device.settle();
         device
@@ -125,37 +138,57 @@ impl Device {
     fn frame(&mut self, events: Vec<Event>) -> bool {
         self.time += 1.0 / 60.0;
         self.app.queue = self.app.engine.queue();
-        let input = egui::RawInput {
+        let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
             ..Default::default()
         };
+        let window = input.viewports.entry(egui::ViewportId::ROOT);
+        window.or_default().fullscreen = Some(self.full_screen);
         let mut output = self.ctx.run_ui(input, |ui| self.app.draw(ui));
         output.textures_delta.clear();
-        let texts = output.shapes.iter().filter_map(|painted| {
+        self.texts.clear();
+        self.colors.clear();
+        self.pictures.clear();
+        for painted in &output.shapes {
+            if let egui::Shape::Rect(shape) = &painted.shape
+                && let Some(picture) = &shape.brush
+            {
+                let seen = (picture.fill_texture_id, picture.uv, shape.rect);
+                self.pictures.push(seen);
+            }
             let egui::Shape::Text(text) = &painted.shape else {
-                return None;
+                continue;
             };
+            let words = text.galley.text().to_owned();
+            if let Some(start) = text.galley.job.sections.first() {
+                let colors = self.colors.entry(words.clone()).or_default();
+                colors.insert(start.format.color);
+            }
             let place = text.visual_bounding_rect();
-            Some((text.galley.text().to_owned(), place, painted.clip_rect))
-        });
-        self.texts = texts.collect();
-        let tree = output.platform_output.accesskit_update.unwrap();
-        self.widgets = tree
-            .nodes
-            .iter()
-            .filter_map(|(_, node)| {
-                let bounds = node.bounds()?;
-                let [left, top, right, bottom] =
-                    [bounds.x0, bounds.y0, bounds.x1, bounds.y1].map(|v| v as f32);
+            self.texts.push((words, place, painted.clip_rect));
+        }
+        let update = output.platform_output.accesskit_update.unwrap();
+        let nodes: HashMap<_, _> = update.nodes.into_iter().collect();
+        self.widgets.clear();
+        // In the order that a screen reader follows.
+        let mut rest = vec![update.tree.unwrap().root];
+        while let Some(node) = rest.pop().and_then(|id| nodes.get(&id)) {
+            rest.extend(node.children().iter().rev());
+            if let (Some(name), Some(b)) = (node.label().or(node.value()), node.bounds()) {
+                let [left, top, right, bottom] = [b.x0, b.y0, b.x1, b.y1].map(|v| v as f32);
                 let rect = Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
-                Some((node.label().or(node.value())?.to_owned(), rect))
-            })
-            .collect();
-        output.viewport_output[&egui::ViewportId::ROOT]
-            .repaint_delay
-            .is_zero()
+                self.widgets.push((name.to_owned(), rect));
+            }
+        }
+        let window = &output.viewport_output[&egui::ViewportId::ROOT];
+        for command in &window.commands {
+            if let egui::ViewportCommand::Fullscreen(full) = command {
+                self.full_screen = *full;
+            }
+        }
+        window.repaint_delay.is_zero()
     }
 
     /// Let animations finish.
@@ -204,20 +237,29 @@ impl Device {
     }
 
     fn tap(&mut self, name: &str) {
-        let names: Vec<_> = self.widgets.iter().map(|(name, _)| name).collect();
-        let place = self
-            .find(name)
-            .unwrap_or_else(|| panic!("no {name:?} in {names:?}"));
+        let screen = Rect::from_min_size(Pos2::ZERO, self.size);
+        let named = |(label, rect): &&(String, Rect)| {
+            // Parts of a list are beside the screen.
+            label == name && screen.contains(rect.center())
+        };
+        let Some((_, place)) = self.widgets.iter().rfind(named) else {
+            let names: Vec<_> = self.widgets.iter().map(|(name, _)| name).collect();
+            panic!("no {name:?} in {names:?}");
+        };
         self.tap_at(place.center());
     }
 
     /// Tap a button that every row has.
     fn tap_in_row(&mut self, row: &str, name: &str) {
-        let row = self.find(row).unwrap().center();
-        let buttons = self.widgets.iter().filter(|(label, _)| label == name);
-        let distance = |rect: &Rect| (rect.center().y - row.y).abs();
-        let nearest = buttons.min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)));
-        self.tap_at(nearest.unwrap().1.center());
+        let named = |name| {
+            let widgets = self.widgets.iter();
+            widgets.filter(move |(label, _)| label == name)
+        };
+        // The row and the text in it have the same name.
+        let is_in_row = |pos| named(row).any(|(_, rect)| rect.contains(pos));
+        let mut buttons = named(name).map(|(_, rect)| rect.center());
+        let button = buttons.find(|pos| is_in_row(*pos)).unwrap();
+        self.tap_at(button);
     }
 
     fn tap_at(&mut self, pos: Pos2) {
@@ -271,7 +313,7 @@ impl Device {
     fn open(&mut self, name: &str, page: Page) {
         self.tap(name);
         assert!(matches!(self.app.screen, Screen::Page(_)), "{name}");
-        self.app.install_page(self.app.last_page, Some(page));
+        self.app.install_page(self.app.last_page, Ok(page));
         self.settle();
     }
 
@@ -364,14 +406,29 @@ fn the_controls_fit_on_every_screen() {
             }
             device.fits(&[&common[..], &["Letra"]].concat(), pane);
         }
-        device
-            .app
-            .engine
-            .set_queue(vec![episode(7), episode(8)], 0, Follow::Nothing);
+        let episodes = [episode(7), episode(8)].map(Arc::new);
+        let engine = &device.app.engine;
+        engine.set_queue(episodes.into(), 0, Follow::Nothing);
         device.settle();
         let more = ["Voltar 15 segundos", "Avançar 15 segundos", "Sobre"];
         device.fits(&[&common[..], &more].concat(), "an episode");
     }
+}
+
+#[test]
+fn the_cover_grows_with_the_window() {
+    // The line of the position is as wide as the cover above it.
+    let width = |width, height| {
+        let mut device = Device::new(vec2(width, height));
+        device.app.now_playing.open();
+        device.settle();
+        device.find("Posição na música").unwrap().width()
+    };
+    let small = width(1040.0, 720.0);
+    assert!(width(1920.0, 1009.0) > 1.6 * small);
+    assert!(width(2560.0, 1400.0) > 2.4 * small);
+    // A square one gets no wider in a window that is low.
+    assert!(width(1920.0, 720.0) < 1.2 * small);
 }
 
 #[test]
@@ -463,12 +520,13 @@ fn results_tell_versions_of_a_song_apart() {
         youtube_id: Some("3mheNafgN80".into()),
         ..version(3, "Ao vivo", "")
     };
+    let versions = [
+        version(1, "Canção", "Canção"),
+        version(2, "Canção", "Um álbum"),
+        video,
+    ];
     device.app.show_results(SearchResults {
-        tracks: vec![
-            version(1, "Canção", "Canção"),
-            version(2, "Canção", "Um álbum"),
-            video,
-        ],
+        tracks: versions.map(Arc::new).into(),
         ..Default::default()
     });
     device.app.search_query = "canção".into();
@@ -521,14 +579,14 @@ fn back_closes_one_thing_at_a_time() {
                 .find("Verso 4")
                 .is_some_and(|line| line.width() > 300.0),
             device.app.now_playing.is_open(),
-            device.app.screen.clone(),
+            device.app.screen,
         )
     };
     let playlist = Screen::Playlist(1);
-    assert_eq!(state(&device), (true, true, true, playlist.clone()));
+    assert_eq!(state(&device), (true, true, true, playlist));
     for expected in [
-        (false, true, true, playlist.clone()),
-        (false, false, true, playlist.clone()),
+        (false, true, true, playlist),
+        (false, false, true, playlist),
         (false, false, false, playlist),
         (false, false, false, Screen::Library),
         (false, false, false, Screen::Home),
@@ -542,18 +600,18 @@ fn back_closes_one_thing_at_a_time() {
 #[test]
 fn a_song_menu_works_from_any_list() {
     let mut device = Device::phone();
-    let song = track(20);
-    device.app.menu = Some(song.clone());
+    let song = Arc::new(track(20));
+    device.app.menu = Some(Arc::clone(&song));
     device.settle();
     device.tap("Tocar a seguir");
     assert_eq!(device.app.engine.queue().next().unwrap().id, 20);
-    device.app.menu = Some(song.clone());
+    device.app.menu = Some(song);
     device.settle();
     device.tap("Adicionar à playlist");
     assert_eq!(device.app.add_target.as_ref().unwrap().id, 20);
     // The song that plays cannot come after itself.
     device.press(egui::Key::BrowserBack);
-    device.app.menu = Some(track(3));
+    device.app.menu = Some(track(3).into());
     device.settle();
     assert!(device.find("Favoritar").is_some());
     assert!(device.find("Tocar a seguir").is_none());
@@ -565,10 +623,11 @@ fn a_song_menu_works_from_any_list() {
         (PageKind::Album, "Dois"),
         (PageKind::Podcast, "Conversa"),
     ];
-    device.app.menu = Some(SavedTrack {
+    let song = SavedTrack {
         pages: pages.map(page).into(),
         ..track(20)
-    });
+    };
+    device.app.menu = Some(song.into());
     device.settle();
     for choice in [
         "Favoritar",
@@ -587,7 +646,7 @@ fn the_keyboard_does_not_cover_the_name_of_a_new_playlist() {
     for i in 0..30 {
         device.app.lib.create_playlist(&format!("Lista {i}"));
     }
-    device.app.add_target = Some(track(7));
+    device.app.add_target = Some(track(7).into());
     device.settle();
     let field = device.find("Nova playlist").unwrap();
     assert!(field.bottom() < 0.4 * device.size.y, "{field:?}");
@@ -602,8 +661,8 @@ fn the_keyboard_does_not_cover_the_name_of_a_new_playlist() {
 #[test]
 fn a_favorite_or_a_download_can_be_searched() {
     let mut device = Device::phone();
-    device.app.lib.favorites = (1..=40).map(track).collect();
-    device.app.lib.downloads = vec![track(7), track(8)];
+    device.app.lib.favorites = tracks(1..=40);
+    device.app.lib.downloads = tracks(7..=8);
     device.tap("Biblioteca");
     // Far down the list, the field is still there.
     device.scroll(-400.0);
@@ -640,7 +699,7 @@ fn a_favorite_or_a_download_can_be_searched() {
 #[test]
 fn closing_the_keyboard_ends_the_typing() {
     let mut device = Device::phone();
-    device.app.lib.favorites = vec![track(1)];
+    device.app.lib.favorites = tracks(1..=1);
     for (page, field) in [
         ("Buscar", "Música, artista ou podcast"),
         ("Biblioteca", "Buscar nas favoritas"),
@@ -680,12 +739,12 @@ fn the_fields_fit_on_every_screen() {
         (1920.0, 1080.0),
     ] {
         let mut device = Device::new(vec2(width, height));
-        device.app.update = UpdateState::Available(Update::default());
+        device.app.update = UpdateState::Available(Arc::default());
         device.settle();
         let tabs = ["Início", "Buscar", "Biblioteca"];
         let others = ["Sonzeira", "Túnel do YouTube", "Atualizar o app"];
         device.fits(&[tabs, others].concat(), "start");
-        device.app.lib.favorites = vec![track(1)];
+        device.app.lib.favorites = tracks(1..=1);
         // On the narrowest phones, the last one takes a swipe.
         let tabs = ["Favoritas", "Playlists", "Downloads", "Seguindo"];
         let tabs = &tabs[..if width < 350.0 { 3 } else { 4 }];
@@ -719,12 +778,16 @@ fn the_fields_fit_on_every_screen() {
 }
 
 /// Artwork of this size, which no network has to deliver.
-fn artwork(name: &str, size: u32) -> String {
+fn artwork(name: &str, size: usize) -> String {
     format!("http://127.0.0.1:9/{name}/{size}x{size}-000000-80-0-0.jpg")
 }
 
-fn picture(size: u32) -> Option<Cover> {
-    let image = egui::ColorImage::filled([size as usize; 2], Color32::RED);
+fn picture(size: usize) -> Option<Cover> {
+    picture_of([size; 2])
+}
+
+fn picture_of(size: [usize; 2]) -> Option<Cover> {
+    let image = egui::ColorImage::filled(size, Color32::RED);
     Some(Cover {
         image,
         bytes: Default::default(),
@@ -737,28 +800,107 @@ fn a_large_cover_gets_sharp_as_soon_as_it_can() {
     let device = &mut Device::phone();
     let ctx = device.ctx.clone();
     let shown = |device: &mut Device, link: &str, pixels| {
-        let texture = device.app.sharp_cover(Some(link), Vec2::splat(pixels));
-        texture.map(|texture| texture.size()[0])
+        let place = Vec2::splat(pixels);
+        let artwork = device.app.sharp_cover(Some(link), place, Fit::Whole);
+        artwork.map(|(texture, _)| texture.size()[0])
     };
     let [small, sharp] = [250, 500].map(|size| artwork("a", size));
     // Alone, a large cover only asks for the size that it needs.
     assert_eq!(shown(device, &small, 480.0), None);
-    assert!(device.app.covers.contains_key(&sharp) && !device.app.covers.contains_key(&small));
+    let covers = &device.app.covers;
+    assert!(covers.contains_key(&*sharp) && !covers.contains_key(&*small));
     // The one of a list stands in until then, and goes on being the right one there.
     assert_eq!(shown(device, &small, 120.0), None);
-    device.app.install_cover(&ctx, small.clone(), picture(250));
+    device.app.install_cover(&ctx, &small, picture(250));
     assert_eq!(shown(device, &small, 480.0), Some(250));
-    device.app.install_cover(&ctx, sharp, picture(500));
+    device.app.install_cover(&ctx, &sharp, picture(500));
     assert_eq!(shown(device, &small, 480.0), Some(500));
     assert_eq!(shown(device, &small, 120.0), Some(250));
 
     // Some have no larger one.
     let small = artwork("b", 250);
     assert_eq!(shown(device, &small, 480.0), None);
-    device.app.install_cover(&ctx, artwork("b", 500), None);
+    device.app.install_cover(&ctx, &artwork("b", 500), None);
     assert_eq!(shown(device, &small, 480.0), None);
-    device.app.install_cover(&ctx, small.clone(), picture(250));
+    device.app.install_cover(&ctx, &small, picture(250));
     assert_eq!(shown(device, &small, 480.0), Some(250));
+}
+
+#[test]
+fn only_a_round_place_cuts_artwork_of_another_shape() {
+    let still = "https://i.ytimg.com/vi/3mheNafgN80/hqdefault.jpg".to_owned();
+    let covers = [(still, [400, 225]), (artwork("a", 250), [250, 250])];
+    let screens = [vec2(384.0, 832.0), vec2(1920.0, 1009.0)];
+    for ((link, size), screen) in covers.iter().flat_map(|cover| screens.map(|s| (cover, s))) {
+        let mut device = Device::new(screen);
+        let ctx = device.ctx.clone();
+        // A computer shows them right away, and nothing arrives here.
+        let lyrics = &mut device.app.now_playing.lyrics;
+        lyrics.insert(7, LyricsState::Missing);
+        let clip = Arc::new(SavedTrack {
+            cover: Some(link.clone()),
+            ..track(7)
+        });
+        let somebody = Card {
+            cover: Some(link.clone()),
+            shape: Shape::Round,
+            ..cards(50..=50).remove(0)
+        };
+        let page = Page {
+            title: "Clipes".into(),
+            shelves: vec![
+                Shelf::of_tracks("Linhas", vec![Arc::clone(&clip)], Follow::Radio),
+                Shelf {
+                    layout: Layout::Sideways,
+                    ..Shelf::of_tracks("Cartões", vec![Arc::clone(&clip)], Follow::Radio)
+                },
+                Shelf::of_cards("Pessoas", Layout::Sideways, vec![somebody]),
+            ],
+            ..Default::default()
+        };
+        let queue = vec![clip, track(8).into()];
+        device.app.engine.set_queue(queue, 0, Follow::Nothing);
+        device.settle();
+        device.open("Disco 1", page);
+        let cover = picture_of(*size);
+        device.app.install_cover(&ctx, link, cover);
+        device.settle();
+        let CoverState::Ready(artwork) = &device.app.covers[&**link].0 else {
+            panic!("no texture");
+        };
+        let texture = artwork.texture.id();
+        let shape = size[0] as f32 / size[1] as f32;
+        // Whether all of each picture can be seen, and how wide it is.
+        let painted = |device: &Device| {
+            let mut pictures = device.pictures.clone();
+            pictures.retain(|(id, ..)| *id == texture);
+            let pictures = pictures.iter().map(|(_, seen, place)| {
+                let height = place.width() * seen.height() / (seen.width() * shape);
+                let same = (height - place.height()).abs() <= 1.0;
+                assert!(same, "another shape at {place:?}");
+                (seen.area() > 0.98, place.width().round())
+            });
+            pictures.collect::<Vec<_>>()
+        };
+        // The small player, a row, a card and a person.
+        let pictures = painted(&device);
+        let card = pictures[2].1;
+        let round = (shape == 1.0, card);
+        assert_eq!(pictures, [(true, 44.0), (true, 46.0), (true, card), round]);
+        device.tap("Abrir o player");
+        let wide = device.find("Posição na música").unwrap().width().round();
+        assert_eq!(
+            painted(&device).last(),
+            Some(&(true, wide)),
+            "{size:?} on {screen}"
+        );
+        device.tap("Mais opções");
+        assert_eq!(
+            painted(&device).last(),
+            Some(&(true, 46.0)),
+            "{size:?} on {screen}"
+        );
+    }
 }
 
 #[test]
@@ -769,7 +911,7 @@ fn covers_out_of_sight_make_room_for_others() {
     let links: Vec<_> = (0..many).map(|i| artwork(&i.to_string(), 1000)).collect();
     let here = |device: &mut Device| {
         let ready = links.iter().filter(|link| {
-            let cover = device.app.covers.get(*link);
+            let cover = device.app.covers.get(&***link);
             cover.is_some_and(|(state, _)| matches!(state, CoverState::Ready(..)))
         });
         ready.cloned().collect::<Vec<_>>()
@@ -778,7 +920,7 @@ fn covers_out_of_sight_make_room_for_others() {
         // The first one stays on the screen all the time.
         device.app.load_cover(Some(&links[0]));
         device.app.load_cover(Some(link));
-        device.app.install_cover(&ctx, link.clone(), picture(1000));
+        device.app.install_cover(&ctx, link, picture(1000));
         device.frame(Vec::new());
     }
     let last = &links[4..];
@@ -789,7 +931,7 @@ fn covers_out_of_sight_make_room_for_others() {
         device.app.load_cover(Some(link));
     }
     for link in &links[1..4] {
-        device.app.install_cover(&ctx, link.clone(), picture(1000));
+        device.app.install_cover(&ctx, link, picture(1000));
     }
     assert_eq!(here(device), links);
 }
@@ -819,6 +961,33 @@ fn the_volume_is_the_same_the_next_time() {
 }
 
 #[test]
+fn a_computer_gives_the_app_the_whole_screen() {
+    let folder = std::env::temp_dir().join(format!("esound-screen-{}", std::process::id()));
+    let mut device = Device::new(vec2(1040.0, 720.0));
+    device.app.store = Store::at(&folder);
+    // What the next start does.
+    let saved = |device: &mut Device| {
+        device.app.store = Store::at(&folder);
+        device.app.store.load().full_screen
+    };
+    device.press(egui::Key::Escape);
+    assert!(!device.full_screen && !saved(&mut device));
+    device.press(egui::Key::F11);
+    assert!(device.full_screen && saved(&mut device));
+    // One thing at a time.
+    device.tap("Túnel do YouTube");
+    device.press(egui::Key::Escape);
+    assert!(device.full_screen && device.find("Fechar").is_none());
+    device.press(egui::Key::Escape);
+    assert!(!device.full_screen && !saved(&mut device));
+    // The system can give it the screen as well.
+    device.full_screen = true;
+    device.press(egui::Key::F11);
+    assert!(!device.full_screen && !saved(&mut device));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn the_update_button_waits_for_what_already_runs() {
     let mut device = Device::phone();
     let button = "Atualizar o app";
@@ -827,7 +996,7 @@ fn the_update_button_waits_for_what_already_runs() {
     device.tap(button);
     assert!(device.app.update_asked);
     // A tap does not start over while the new version arrives.
-    device.app.update = UpdateState::Installing(Update::default(), 0.4);
+    device.app.update = UpdateState::Installing(Arc::default(), 0.4);
     device.settle();
     device.tap(button);
     assert!(matches!(device.app.update, UpdateState::Installing(_, 0.4)));
@@ -891,7 +1060,7 @@ fn a_start_page_without_a_connection_says_so_once() {
         assert!(device.shows(part.title()), "{part:?}");
     }
     // One of them is enough to be a start page.
-    let chart = Shelf::of_tracks("Em alta", vec![track(1)], Follow::Radio);
+    let chart = Shelf::of_tracks("Em alta", tracks(1..=1), Follow::Radio);
     device.app.install_home(HomePart::Chart, Some(chart));
     device.app.install_home(HomePart::Releases, None);
     device.app.install_home(HomePart::Shows, None);
@@ -972,11 +1141,7 @@ fn a_finger_moves_the_row_or_the_page() {
 fn artist() -> Page {
     let songs = Shelf {
         more: Some(link(PageKind::Playlist, "Top músicas")),
-        ..Shelf::of_tracks(
-            "Top músicas",
-            (11..=15).map(track).collect(),
-            Follow::List("songs".into()),
-        )
+        ..Shelf::of_tracks("Top músicas", tracks(11..=15), Follow::List("songs".into()))
     };
     let albums = Shelf::of_cards("Álbuns", Layout::Sideways, cards(1..=10));
     Page {
@@ -993,13 +1158,14 @@ fn artist() -> Page {
 #[test]
 fn the_menu_of_a_song_leads_to_its_artist() {
     let mut device = Device::phone();
-    device.app.menu = Some(SavedTrack {
+    let song = SavedTrack {
         pages: vec![
             link(PageKind::Artist, "Banda"),
             link(PageKind::Album, "Dois"),
         ],
         ..track(20)
-    });
+    };
+    device.app.menu = Some(song.into());
     device.app.now_playing.open();
     device.settle();
     assert!(device.find("Ver Dois").is_some());
@@ -1065,7 +1231,8 @@ fn a_page_that_does_not_load_goes_back() {
     // The name is there already.
     assert!(device.find("Disco 2").is_some());
     let number = device.app.last_page;
-    device.app.install_page(number, None);
+    let failed = || Err(anyhow::anyhow!("no answer"));
+    device.app.install_page(number, failed());
     device.settle();
     assert_eq!(
         (&device.app.screen, device.app.pages.len()),
@@ -1076,13 +1243,65 @@ fn a_page_that_does_not_load_goes_back() {
     device.tap("Disco 1");
     device.tap("Voltar");
     device.app.notice = None;
-    device.app.install_page(number + 1, None);
-    device.app.install_page(number + 1, Some(artist()));
+    device.app.install_page(number + 1, failed());
+    device.app.install_page(number + 1, Ok(artist()));
     assert_eq!(
         (&device.app.screen, device.app.pages.len()),
         (&Screen::Home, 0)
     );
     assert!(device.app.notice.is_none());
+}
+
+#[test]
+fn a_network_that_youtube_refuses_is_not_called_a_bad_connection() {
+    use crate::youtube::AudioUnavailable::VerificationRequired;
+    let refused = || anyhow::Error::new(VerificationRequired).context("ask YouTube");
+    type Try = fn(&mut Device, anyhow::Error) -> String;
+    let page: Try = |device, error| {
+        device.tap("Disco 1");
+        let number = device.app.last_page;
+        device.app.install_page(number, Err(error));
+        device.app.notice.take().unwrap().0.into()
+    };
+    let search: Try = |device, error| {
+        device.app.show_results(SearchResults {
+            without_youtube: Some(error),
+            ..Default::default()
+        });
+        device.app.notice.take().unwrap().0.into()
+    };
+    let song: Try = |device, error| device.app.explain(&error).into();
+    for attempt in [page, search, song] {
+        let mut device = Device::phone();
+        assert_eq!(
+            attempt(&mut device, refused()),
+            "YouTube bloqueou esta rede"
+        );
+        device.settle();
+        assert!(device.find("Ativar túnel").is_some());
+        // Whoever does not want it is asked only once.
+        device.press(egui::Key::Escape);
+        assert_eq!(
+            attempt(&mut device, refused()),
+            "YouTube bloqueou esta rede"
+        );
+        device.settle();
+        assert!(device.find("Ativar túnel").is_none());
+    }
+
+    let mut device = Device::phone();
+    let other = page(&mut device, anyhow::anyhow!("no answer"));
+    assert_eq!(other, "Não foi possível abrir. Confira a conexão.");
+    device.settle();
+    let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let profile = serde_json::json!({
+        "private_key": key, "peer_key": key, "addresses": [], "endpoints": [],
+    });
+    device.app.lib.tunnel = Some(serde_json::from_value(profile).unwrap());
+    let with_tunnel = page(&mut device, refused());
+    assert_eq!(with_tunnel, "YouTube recusou esta rede e o túnel");
+    device.settle();
+    assert!(device.app.tunnel_dialog == TunnelDialog::Closed);
 }
 
 #[test]
@@ -1094,11 +1313,11 @@ fn a_long_list_goes_on_by_itself() {
     };
     let follow = |token| Follow::Page {
         rest: rest(token),
-        common: Box::default(),
+        common: Arc::default(),
     };
     let list = |ids: std::ops::RangeInclusive<u64>, token| Shelf {
         rest: Some(rest(token)),
-        ..Shelf::of_tracks("Todas", ids.map(track).collect(), follow(token))
+        ..Shelf::of_tracks("Todas", tracks(ids), follow(token))
     };
     let page = Page {
         title: "Todas".into(),
@@ -1138,7 +1357,7 @@ fn an_episode_can_be_heard_bit_by_bit() {
     let folder = std::env::temp_dir().join(format!("esound-episodes-{}", std::process::id()));
     let store = Store::at(&folder);
     let mut places = store.places();
-    places.keep(&episode(7), Duration::from_secs(80));
+    places.keep(&episode(7).into(), Duration::from_secs(80));
     device.app.engine.set_places(places);
     device.settle();
     assert!(device.find("Continuar ouvindo").is_some());
@@ -1176,12 +1395,104 @@ fn an_episode_can_be_heard_bit_by_bit() {
 }
 
 #[test]
+fn an_episode_can_leave_those_to_go_on_with() {
+    for size in [vec2(320.0, 640.0), vec2(384.0, 832.0), vec2(1040.0, 720.0)] {
+        let mut device = Device::new(size);
+        let mut places = crate::storage::Places::default();
+        for id in [9, 8, 7] {
+            places.keep(&episode(id).into(), Duration::from_secs(80));
+        }
+        device.app.engine.set_places(places);
+        device.settle();
+        let x = "Tirar de Continuar ouvindo";
+        assert!(device.find("Remover da fila").is_none());
+        device.tap_in_row(&episode(7).title, x);
+        assert!(device.find(&episode(7).title).is_none(), "{size:?}");
+        assert!(device.find(&episode(8).title).is_some());
+        assert_eq!(device.app.queue.current().unwrap().id, 3, "nothing plays");
+        // It has not been heard, and would go on where it was.
+        assert!(device.app.engine.heard().is_empty());
+        assert_eq!(device.app.engine.begun().len(), 3);
+        for _ in 0..2 {
+            device.tap(x);
+        }
+        assert!(device.find("Continuar ouvindo").is_none() && device.find(x).is_none());
+    }
+}
+
+#[test]
+fn what_was_heard_has_its_own_color_in_every_list() {
+    let mut device = Device::phone();
+    let color = |device: &Device, text: &str| {
+        let colors = device.colors.get(text);
+        let colors = colors.unwrap_or_else(|| panic!("no {text:?} on the screen"));
+        assert_eq!(colors.len(), 1, "{text}");
+        *colors.iter().next().unwrap()
+    };
+    let mut places = crate::storage::Places::default();
+    // Episode 9 plays for the second time.
+    for (id, heard, begun) in [(7, true, false), (8, false, true), (9, true, true)] {
+        places.set_heard(id, heard);
+        if begun {
+            places.keep(&episode(id).into(), Duration::from_secs(80));
+        }
+    }
+    device.app.engine.set_places(places);
+    let episodes: Vec<_> = (6..=9).map(episode).map(Arc::new).collect();
+    let list = Shelf::of_tracks("Episódios", episodes.clone(), Follow::Radio);
+    let grid = Shelf {
+        layout: Layout::Grid,
+        ..Shelf::of_tracks("Cartões", episodes.clone(), Follow::Radio)
+    };
+    for shelf in [grid, list] {
+        device.app.open_tab(Screen::Home);
+        device.settle();
+        let page = Page {
+            title: "Conversa".into(),
+            shelves: vec![shelf],
+            ..Default::default()
+        };
+        device.open("Disco 1", page);
+        for (id, title, state) in [
+            (6, theme::TEXT, ""),
+            (7, theme::HEARD, "\u{E182} Ouvido  ·  "),
+            (8, theme::TEXT, "restam 2 min  ·  "),
+            (9, theme::HEARD, "restam 2 min  ·  "),
+        ] {
+            assert_eq!(color(&device, &episode(id).title), title, "episode {id}");
+            let below = format!("{state}há 5 dias");
+            let same = |(text, ..): &&(String, Rect, Rect)| *text == below;
+            assert!(device.texts.iter().any(|text| same(&text)), "{below}");
+        }
+    }
+
+    // The menu says what is not the case yet.
+    device.tap_in_row(&episode(6).title, "Mais opções");
+    device.tap("Marcar como ouvido");
+    assert_eq!(color(&device, &episode(6).title), theme::HEARD);
+    device.tap_in_row(&episode(6).title, "Mais opções");
+    device.tap("Marcar como não ouvido");
+    assert_eq!(color(&device, &episode(6).title), theme::TEXT);
+    // The one that plays stands out most, as always.
+    device.app.engine.set_queue(episodes, 1, Follow::Nothing);
+    device.settle();
+    let row = &device.colors[&episode(7).title];
+    assert!(row.contains(&theme::ACCENT) && !row.contains(&theme::HEARD));
+    // Songs have no such thing.
+    device.app.open_tab(Screen::Home);
+    device.settle();
+    device.tap_in_row("Música 1", "Mais opções");
+    assert!(device.find("Favoritar").is_some());
+    assert!(device.find("Marcar como ouvido").is_none());
+}
+
+#[test]
 fn a_search_shows_what_it_found_of_every_kind() {
     let mut device = Device::phone();
     let podcasts = Shelf::of_cards("Podcasts", Layout::Sideways, cards(1..=3));
-    let episodes = Shelf::of_tracks("Episódios", vec![episode(7)], Follow::Radio);
+    let episodes = Shelf::of_tracks("Episódios", vec![episode(7).into()], Follow::Radio);
     device.app.show_results(SearchResults {
-        videos: vec![track(1)],
+        videos: tracks(1..=1),
         artists: vec![Shelf::of_cards("Artistas", Layout::Rows, cards(4..=5))],
         podcasts: vec![podcasts, episodes, Shelf::default()],
         ..Default::default()
@@ -1197,4 +1508,114 @@ fn a_search_shows_what_it_found_of_every_kind() {
     device.tap("Vídeos");
     device.tap("Música 1");
     assert_eq!(device.app.source, "Rádio de Música 1");
+}
+
+/// Counts how often a thread asks for memory of one size. Whoever copies a text
+/// asks for exactly its length.
+struct Watch;
+
+thread_local! {
+    static WATCHED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+// SAFETY: the allocator of the system does the work.
+unsafe impl GlobalAlloc for Watch {
+    unsafe fn alloc(&self, memory: std::alloc::Layout) -> *mut u8 {
+        let (size, times) = WATCHED.get();
+        if memory.size() == size {
+            WATCHED.set((size, times + 1));
+        }
+        unsafe { System.alloc(memory) }
+    }
+
+    unsafe fn dealloc(&self, place: *mut u8, memory: std::alloc::Layout) {
+        unsafe { System.dealloc(place, memory) }
+    }
+
+    unsafe fn realloc(&self, place: *mut u8, memory: std::alloc::Layout, size: usize) -> *mut u8 {
+        unsafe { System.realloc(place, memory, size) }
+    }
+}
+
+#[global_allocator]
+static WATCH: Watch = Watch;
+
+/// Lists, the queue and the player share the tracks that they show. Each one
+/// has a text of an unusual length here, which gives a copy away.
+#[test]
+fn no_screen_copies_a_track() {
+    const LENGTH: usize = 7_919;
+    let copies = || WATCHED.replace((LENGTH, 0)).1;
+    let song = |id| SavedTrack {
+        youtube_id: Some("x".repeat(LENGTH)),
+        ..track(id)
+    };
+    let songs = |ids: std::ops::RangeInclusive<u64>| ids.map(song).map(Arc::new).collect();
+    let one = song(1);
+    copies();
+    assert_eq!(one.clone(), one);
+    assert_eq!(copies(), 1);
+
+    for size in [vec2(384.0, 832.0), vec2(1040.0, 720.0)] {
+        let mut device = Device::new(size);
+        device.app.home[1].1 = Ok(Shelf::of_tracks("Em alta", songs(1..=30), Follow::Radio));
+        device.app.lib.favorites = songs(31..=60);
+        device
+            .app
+            .engine
+            .set_queue(songs(1..=20), 2, Follow::Nothing);
+        // A computer shows them right away, and nothing arrives here.
+        for id in 33..=34 {
+            let lyrics = &mut device.app.now_playing.lyrics;
+            lyrics.insert(id, LyricsState::Missing);
+        }
+        let page = Page {
+            title: "Disco 1".into(),
+            shelves: vec![Shelf::of_tracks("Disco 1", songs(61..=80), Follow::Nothing)],
+            ..Default::default()
+        };
+        let found = SearchResults {
+            tracks: songs(81..=99),
+            ..Default::default()
+        };
+        copies();
+
+        device.settle();
+        device.scroll(-200.0);
+        device.tap("Música 5");
+        assert_eq!((device.playing(), copies()), (5, 0), "start page, {size}");
+        device.scroll(200.0);
+        device.open("Disco 1", page);
+        device.tap("Música 63");
+        assert_eq!((device.playing(), copies()), (63, 0), "album, {size}");
+        device.app.show_results(found);
+        device.app.search_query = "canção".into();
+        device.app.submitted_query = "canção".into();
+        device.tap("Buscar");
+        device.tap("Música 82");
+        assert_eq!((device.playing(), copies()), (82, 0), "results, {size}");
+
+        device.tap("Biblioteca");
+        device.tap("Buscar nas favoritas");
+        device.type_text("musica 3");
+        device.tap("Música 33");
+        assert_eq!((device.playing(), copies()), (33, 0), "favorites, {size}");
+        device.tap_in_row("Música 34", "Mais opções");
+        device.tap("Tocar a seguir");
+        device.tap_in_row("Música 35", "Mais opções");
+        device.tap("Adicionar à playlist");
+        device.tap("Nova playlist");
+        device.type_text("Festa");
+        device.press(egui::Key::Enter);
+        assert_eq!(device.app.lib.playlists[0].tracks[0].id, 35);
+        assert_eq!(copies(), 0, "menu, {size}");
+
+        device.tap("Abrir o player");
+        device.tap("Próxima");
+        assert_eq!((device.playing(), copies()), (34, 0), "player, {size}");
+        device.tap("Remover das favoritas");
+        device.tap("A seguir");
+        device.tap_in_row("Música 35", "Remover da fila");
+        assert_eq!(copies(), 0, "queue, {size}");
+    }
 }

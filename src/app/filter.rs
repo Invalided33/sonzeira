@@ -2,6 +2,7 @@
 
 use crate::models::SavedTrack;
 use crate::youtube::normalize;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct Filter {
@@ -24,7 +25,7 @@ impl Filter {
 
     /// The places of the songs that have every typed word in their title,
     /// artist or album. `None` without anything to look for.
-    pub(super) fn find(&mut self, tracks: &[SavedTrack]) -> Option<Vec<usize>> {
+    pub(super) fn find(&mut self, tracks: &[Arc<SavedTrack>]) -> Option<Vec<usize>> {
         let text = normalize(&self.text);
         if text.is_empty() {
             return None;
@@ -53,8 +54,8 @@ impl Filter {
 mod tests {
     use super::*;
 
-    fn song(id: u64, title: &str, artist: &str, album: &str) -> SavedTrack {
-        SavedTrack {
+    fn song(id: u64, title: &str, artist: &str, album: &str) -> Arc<SavedTrack> {
+        Arc::new(SavedTrack {
             title: title.into(),
             artist: artist.into(),
             album: album.into(),
@@ -63,7 +64,7 @@ mod tests {
                 ..Default::default()
             }
             .into()
-        }
+        })
     }
 
     #[test]

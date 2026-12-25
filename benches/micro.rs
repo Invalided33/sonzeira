@@ -3,6 +3,11 @@
 //! `cargo bench` compares with the previous run on the same computer. To also
 //! decode a whole song, name its file: `SONG=song.webm cargo bench -- song`.
 
+#![deny(clippy::redundant_clone)]
+#![deny(clippy::clone_on_copy)]
+#![warn(clippy::clone_on_ref_ptr)]
+#![warn(clippy::unnecessary_to_owned)]
+
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use egui::{Color32, ColorImage};
 use esound_rs::audio::{Audio, Resampler};

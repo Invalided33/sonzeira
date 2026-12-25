@@ -25,10 +25,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 pub struct Reply {
     pub status: StatusCode,
     pub headers: HeaderMap,
-    pub body: Vec<u8>,
+    pub body: Bytes,
 }
 
-#[derive(Clone)]
 pub struct Http3 {
     config: quinn::ClientConfig,
 }
@@ -117,7 +116,7 @@ impl Connection {
             Ok(Reply {
                 status: head.status,
                 headers: head.headers,
-                body,
+                body: body.into(),
             })
         };
         timeout(REQUEST_TIMEOUT, exchange)
@@ -138,7 +137,7 @@ mod tests {
         let identity = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
         let certificate = identity.cert.der().clone();
         let key = PrivateKeyDer::try_from(identity.signing_key.serialize_der()).unwrap();
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()

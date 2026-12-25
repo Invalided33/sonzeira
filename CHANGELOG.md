@@ -1,5 +1,24 @@
 # Novidades
 
+## 0.5.0
+
+- **Tirar de "Continuar ouvindo".** Cada episódio dali tem um X. Ele sai da lista sem
+  contar como ouvido, e continua do mesmo ponto se você o tocar de novo.
+- **O que já foi ouvido tem outra cor** em todas as listas, com a palavra "Ouvido" na
+  linha. Vale para o episódio que tocou até o fim e para o que você marcou. Agora dá para
+  marcar qualquer episódio pelo menu, e também desmarcar. Os que você ouviu nas versões
+  anteriores não ficaram registrados.
+- **No computador, o app abre com a janela maximizada**, e a capa do player cresce com
+  ela. F11 põe em tela cheia, sem a moldura, e ele volta a abrir assim. F11 ou Esc saem
+  dela.
+- **O túnel também leva a busca.** Quando o YouTube recusa a rede, a busca, as páginas, a
+  rádio e o texto dos episódios passam por ele, como o áudio já passava. Com ele
+  desligado, o app diz que o YouTube bloqueou a rede e oferece ligá-lo.
+- **Capas inteiras.** As que não são quadradas, como as de muitos clipes, apareciam
+  cortadas dos lados. Agora cabem inteiras nas listas, no miniplayer e no player.
+- **Telas mais leves.** Desenhar uma tela gasta de 23% a 35% menos processador, conforme
+  a tela. A medida é do computador, em 18 telas, sem contar a placa de vídeo.
+
 ## 0.4.0
 
 - **Podcasts.** Eles aparecem no Início e na busca, com página própria e todos os

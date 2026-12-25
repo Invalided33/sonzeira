@@ -8,6 +8,7 @@
 use super::{artwork, parse_length, text_of, valid_video_id};
 use crate::models::*;
 use serde_json::Value;
+use std::sync::Arc;
 
 /// How YouTube Music marks a released song, a music video, and what else the
 /// artist or label published, such as a whole concert. Other videos are uploads
@@ -224,7 +225,7 @@ fn row(row: &Value, common: &SavedTrack) -> Option<Item> {
     track.duration = parse_length(&text(row, length)).unwrap_or_default();
     track.explicit = is_explicit(row.get("badges"));
     track.cover = cover.or(track.cover);
-    Some(Item::Track(track, Shape::Square))
+    Some(Item::Track(Arc::new(track), Shape::Square))
 }
 
 fn said(parts: impl Iterator<Item = Part>) -> String {
@@ -250,7 +251,7 @@ fn card(card: &Value, common: &SavedTrack) -> Option<Item> {
         let mut track = track(video.as_str()?, title, kind, vec![line], common)?;
         track.explicit = is_explicit(card.get("subtitleBadges"));
         track.cover = cover.or(track.cover);
-        return Some(Item::Track(track, shape));
+        return Some(Item::Track(Arc::new(track), shape));
     }
     Some(Item::Card(Card {
         link: Link::Page(page_link(Some(tap), &title)?),
@@ -272,7 +273,7 @@ fn episode(row: &Value, common: &SavedTrack) -> Option<Item> {
     let kind = kind(tap).unwrap_or(Kind::Episode);
     let mut track = track(video, text(row, "/title"), kind, lines.into(), common)?;
     track.cover = picture(row, "thumbnail").or(track.cover);
-    Some(Item::Track(track, Shape::Wide))
+    Some(Item::Track(Arc::new(track), Shape::Wide))
 }
 
 fn items(entries: &[Value], common: &SavedTrack) -> Vec<Item> {
@@ -304,14 +305,13 @@ fn rest(value: &Value, entries: &[Value], service: &'static str) -> Option<Rest>
         let command = "/continuationItemRenderer/continuationEndpoint/continuationCommand/token";
         entry.pointer(command)
     });
-    let token = own.or(last)?.as_str()?.to_owned();
+    let token = own.or(last)?.as_str()?.into();
     Some(Rest { service, token })
 }
 
 /// The playlist that a shelf plays, if it is one.
-fn playlist(value: &Value, entries: &[Value]) -> Option<String> {
-    let own = value.get("playlistId");
-    let of_entry = |entry: &Value| {
+fn playlist<'a>(value: &'a Value, entries: &'a [Value]) -> Option<&'a str> {
+    let of_entry = |entry: &'a Value| {
         let tap = entry
             .pointer(concat!(
                 "/musicResponsiveListItemRenderer/flexColumns/0/",
@@ -319,10 +319,10 @@ fn playlist(value: &Value, entries: &[Value]) -> Option<String> {
             ))
             .or_else(|| entry.pointer("/musicTwoRowItemRenderer/navigationEndpoint"))
             .or_else(|| entry.pointer("/musicMultiRowListItemRenderer/onTap"));
-        tap?.pointer("/watchEndpoint/playlistId").cloned()
+        tap?.pointer("/watchEndpoint/playlistId")
     };
-    let id = own.cloned().or_else(|| entries.iter().find_map(of_entry))?;
-    Some(id.as_str()?.to_owned())
+    let own = value.get("playlistId");
+    own.or_else(|| entries.iter().find_map(of_entry))?.as_str()
 }
 
 fn shelf(section: &Value, common: &SavedTrack, service: &'static str) -> Option<Shelf> {
@@ -366,7 +366,7 @@ fn shelf(section: &Value, common: &SavedTrack, service: &'static str) -> Option<
         items,
         more,
         rest: rest(value, entries, service),
-        follow: playlist(value, entries).map_or(Follow::Radio, Follow::List),
+        follow: playlist(value, entries).map_or(Follow::Radio, |id| Follow::List(id.into())),
     })
 }
 
@@ -427,30 +427,26 @@ fn head(answer: &Value, link: &PageLink) -> Page {
 }
 
 /// What the rows of a page leave out, because the page says it already.
-fn common(page: &Page, link: &PageLink) -> SavedTrack {
-    let cover = page.picture.as_ref().map(|(picture, _)| picture.clone());
-    let own = PageLink {
-        name: page.title.clone(),
-        ..link.clone()
-    };
-    match link.kind {
+fn common(page: &Page, own: &PageLink) -> SavedTrack {
+    let cover = page.picture.as_ref().map(|(picture, _)| picture);
+    match own.kind {
         PageKind::Album => {
             let by = page.by.iter().filter_map(|(_, link)| match link {
-                Some(Link::Page(link)) => Some(link.clone()),
+                Some(Link::Page(link)) => Some(link),
                 _ => None,
             });
             SavedTrack {
                 artist: page.by.iter().map(|(name, _)| name.as_str()).collect(),
                 album: page.title.clone(),
-                cover,
-                pages: by.chain([own]).collect(),
+                cover: cover.cloned(),
+                pages: by.chain([own]).cloned().collect(),
                 ..Default::default()
             }
         }
         PageKind::Podcast | PageKind::Channel => SavedTrack {
             artist: page.title.clone(),
-            cover: page.icon.clone().or(cover),
-            pages: vec![own],
+            cover: page.icon.as_ref().or(cover).cloned(),
+            pages: vec![own.clone()],
             ..Default::default()
         },
         _ => SavedTrack::default(),
@@ -460,7 +456,14 @@ fn common(page: &Page, link: &PageLink) -> SavedTrack {
 /// A whole page. Fails only if there is nothing on it.
 pub(super) fn page(answer: &Value, link: &PageLink) -> Option<Page> {
     let mut page = head(answer, link);
-    page.common = common(&page, link);
+    // It goes by the name that it has given itself.
+    let own = PageLink {
+        kind: link.kind,
+        name: page.title.clone(),
+        id: link.id.clone(),
+        params: link.params.clone(),
+    };
+    page.common = common(&page, &own).into();
     let single = concat!(
         "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/",
         "sectionListRenderer/contents"
@@ -485,14 +488,11 @@ pub(super) fn page(answer: &Value, link: &PageLink) -> Option<Page> {
     if link.kind == PageKind::Podcast
         && let Some(shelf) = page.shelves.first_mut()
     {
-        let common = Box::new(page.common.clone());
+        let common = Arc::clone(&page.common);
         let rest = shelf.rest.clone();
         shelf.follow = rest.map_or(Follow::Nothing, |rest| Follow::Page { rest, common });
     }
-    page.link = Some(PageLink {
-        name: page.title.clone(),
-        ..link.clone()
-    });
+    page.link = Some(own);
     let empty = page.shelves.is_empty() && page.about.is_empty();
     (!empty).then_some(page)
 }
@@ -704,12 +704,13 @@ mod tests {
             artist: "Banda".into(),
             album: "Dois".into(),
             note: "Tocou 202 mi vezes".into(),
-            pages: vec![artist.clone(), album.clone()],
+            pages: vec![artist, album.clone()],
             ..Default::default()
         };
+        let songs_of_it = Follow::List("OLAKsongs".into());
         let expected = Shelf {
             more: Some(link(PageKind::Playlist, "Top músicas", "VLsongs")),
-            ..Shelf::of_tracks("Top músicas", vec![song], Follow::List("OLAKsongs".into()))
+            ..Shelf::of_tracks("Top músicas", vec![song.into()], songs_of_it)
         };
         assert_eq!(*songs, expected);
         let card = Card {
@@ -826,7 +827,7 @@ mod tests {
         assert_eq!((rest.service, &*rest.token), ("browse", "next page"));
         let follow = Follow::Page {
             rest,
-            common: Box::new(page.common.clone()),
+            common: Arc::clone(&page.common),
         };
         assert_eq!(list.follow, follow, "its playlist can have another order");
         assert_eq!(show(&contents[..1]).shelves[0].follow, Follow::Nothing);

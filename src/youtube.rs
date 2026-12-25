@@ -17,8 +17,10 @@ mod page;
 use crate::http3::{self, Http3, Reply};
 use crate::models::{Item, Kind, Page, PageKind, PageLink, Rest, SavedTrack, Shelf, video_key};
 use anyhow::{Context, Result, bail};
+use futures::future::BoxFuture;
 use icu_normalizer::properties::{CanonicalDecompositionBorrowed, Decomposed};
-use reqwest::{StatusCode, header};
+use reqwest::header::{self, HeaderMap};
+use reqwest::{Request, Response, StatusCode};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
@@ -222,13 +224,40 @@ struct Session {
     trusted: bool,
 }
 
+/// Takes a question to a website and brings the answer.
+pub(crate) trait Web: Send + Sync {
+    fn ask(&self, question: Request) -> BoxFuture<'_, Result<Response>>;
+}
+
+impl Web for reqwest::Client {
+    fn ask(&self, question: Request) -> BoxFuture<'_, Result<Response>> {
+        let answer = self.execute(question);
+        Box::pin(async { Ok(answer.await?) })
+    }
+}
+
+/// Whether this is about the address that a request came from, and not about
+/// what it asked for.
+pub(crate) fn refusal(status: StatusCode, headers: &HeaderMap) -> Option<AudioUnavailable> {
+    match status {
+        StatusCode::FORBIDDEN => Some(AudioUnavailable::VerificationRequired),
+        StatusCode::TOO_MANY_REQUESTS => {
+            let delay = headers.get(header::RETRY_AFTER);
+            let delay = delay.and_then(|h| h.to_str().ok()?.parse().ok());
+            let delay = Duration::from_secs(delay.unwrap_or(300));
+            Some(AudioUnavailable::RateLimited(delay))
+        }
+        _ => None,
+    }
+}
+
 /// How song requests reach YouTube.
-enum Link {
-    Tcp(reqwest::Client),
+enum Link<'a> {
+    Tcp(&'a reqwest::Client),
     Quic(http3::Connection),
 }
 
-impl Link {
+impl Link<'_> {
     async fn post(
         &self,
         url: &str,
@@ -248,35 +277,40 @@ impl Link {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let response = request.send().await?;
+        let mut response = request.send().await?;
         Ok(Reply {
             status: response.status(),
-            headers: response.headers().clone(),
-            body: response.bytes().await?.into(),
+            headers: std::mem::take(response.headers_mut()),
+            body: response.bytes().await?,
         })
     }
 }
 
 fn decode(reply: &Reply) -> Result<Value> {
+    if let Some(refusal) = refusal(reply.status, &reply.headers) {
+        return Err(refusal.into());
+    }
     anyhow::ensure!(reply.status.is_success(), "HTTP {}", reply.status);
     Ok(serde_json::from_slice(&reply.body)?)
 }
 
 /// Thin wrapper around a shared [`reqwest::Client`] that speaks InnerTube.
-#[derive(Clone)]
 pub struct Innertube {
     http: reqwest::Client,
-    /// For song requests. Nothing else gets refused over TCP.
+    /// For everything but songs.
+    web: Box<dyn Web>,
+    /// For songs, which some addresses only get this way.
     http3: Option<Http3>,
-    session: Arc<Mutex<Option<Session>>>,
+    session: Mutex<Option<Session>>,
 }
 
 impl Innertube {
     pub fn new(http: reqwest::Client) -> Self {
         Self {
+            web: Box::new(http.clone()),
             http,
             http3: None,
-            session: Arc::default(),
+            session: Mutex::default(),
         }
     }
 
@@ -288,11 +322,19 @@ impl Innertube {
         })
     }
 
+    pub(crate) fn asking(self, web: Box<dyn Web>) -> Self {
+        Self { web, ..self }
+    }
+
     /// What the service plays after a video: the rest of a playlist, or
     /// without one the radio of a song. A radio varies on every call. Nothing
     /// after the end of a playlist is an answer, but without a queue the call
     /// has failed. It never falls back to a search by title.
-    pub async fn following(&self, video: &str, playlist: Option<&str>) -> Result<Vec<SavedTrack>> {
+    pub async fn following(
+        &self,
+        video: &str,
+        playlist: Option<&str>,
+    ) -> Result<Vec<Arc<SavedTrack>>> {
         anyhow::ensure!(valid_video_id(video), "invalid YouTube Music seed");
         let radio = format!("RDAMVM{video}");
         let playlist = playlist.unwrap_or(&radio);
@@ -355,7 +397,7 @@ impl Innertube {
     }
 
     /// What videos are, in their order. Leaves out those that cannot be played.
-    pub async fn describe(&self, ids: &[String]) -> Result<Vec<SavedTrack>> {
+    pub async fn describe(&self, ids: &[String]) -> Result<Vec<Arc<SavedTrack>>> {
         let body = json!({ "videoIds": ids });
         let response = self
             .ask(
@@ -463,25 +505,32 @@ impl Innertube {
         mut body: Value,
     ) -> Result<Value> {
         let url = format!("{}/youtubei/v1/{service}?prettyPrint=false", site.host);
-        let home = json!({"hl": ENGLISH, "gl": "US"});
-        let mut client = json!({ "hl": language });
+        let mut at_home = false;
         loop {
-            let last = client == home;
+            let mut client = if at_home {
+                json!({"hl": ENGLISH, "gl": "US"})
+            } else {
+                json!({ "hl": language })
+            };
             client["clientName"] = site.client.into();
             client["clientVersion"] = site.version.into();
-            body["context"] = json!({ "client": client });
+            body["context"]["client"] = client;
             let request = self.http.post(&url).query(&[("fields", fields)]);
             let request = request.timeout(Duration::from_secs(8)).json(&body);
-            let response = request.send().await;
+            let response = self.web.ask(request.build()?).await;
             let response = response.with_context(|| format!("ask YouTube, {service}"))?;
-            if last || response.status() != StatusCode::BAD_REQUEST {
+            if let Some(refusal) = refusal(response.status(), response.headers()) {
+                let error = anyhow::Error::new(refusal);
+                return Err(error.context(format!("ask YouTube, {service}")));
+            }
+            if at_home || response.status() != StatusCode::BAD_REQUEST {
                 let answer: Value = response.error_for_status()?.json().await?;
-                if last || says_something(&answer) {
+                if at_home || says_something(&answer) {
                     return Ok(answer);
                 }
             }
             log::info!("YouTube has no {service} for {language} in this country");
-            client = home.clone();
+            at_home = true;
         }
     }
 
@@ -489,7 +538,7 @@ impl Innertube {
     pub async fn audio_stream(&self, video_id: &str) -> Result<AudioStream> {
         let link = match &self.http3 {
             Some(http3) => Link::Quic(http3.connect(YTI_DOMAIN).await?),
-            None => Link::Tcp(self.http.clone()),
+            None => Link::Tcp(&self.http),
         };
         let error = match self.opus_stream(&link, video_id).await {
             Ok(stream) => return Ok(stream),
@@ -509,7 +558,7 @@ impl Innertube {
     }
 
     /// Find a session that the CDN trusts and keep it for the next songs.
-    async fn opus_stream(&self, link: &Link, video_id: &str) -> Result<AudioStream> {
+    async fn opus_stream(&self, link: &Link<'_>, video_id: &str) -> Result<AudioStream> {
         for _ in 0..SESSION_ATTEMPTS {
             let session = self.session(link).await?;
             let response = self
@@ -555,7 +604,7 @@ impl Innertube {
         }
     }
 
-    async fn session(&self, link: &Link) -> Result<Session> {
+    async fn session(&self, link: &Link<'_>) -> Result<Session> {
         if let Some(session) = self.session.lock().unwrap().clone() {
             return Ok(session);
         }
@@ -581,7 +630,7 @@ impl Innertube {
 
     async fn player(
         &self,
-        link: &Link,
+        link: &Link<'_>,
         client: &PlayerClient,
         video_id: &str,
         visitor: Option<&str>,
@@ -618,16 +667,7 @@ impl Innertube {
             .await
             .context("POST /youtubei/v1/player")?;
         let status = reply.status;
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let delay = reply
-                .headers
-                .get(header::RETRY_AFTER)
-                .and_then(|h| h.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(300);
-            return Err(AudioUnavailable::RateLimited(Duration::from_secs(delay)).into());
-        }
-        if status.is_client_error() {
+        if status.is_client_error() && refusal(status, &reply.headers).is_none() {
             return Err(AudioUnavailable::Refused(format!("HTTP {status}")).into());
         }
         let response = decode(&reply).context("/player response")?;
@@ -685,8 +725,9 @@ fn check_playability(response: &Value) -> Result<()> {
     .into())
 }
 
-/// Direct audio URL and stream metadata selected from `/player`.
-#[derive(Debug, Clone)]
+/// Direct audio URL and stream metadata selected from `/player`. The ranges
+/// that arrive at the same time share it.
+#[derive(Debug)]
 pub struct AudioStream {
     pub url: String,
     pub content_length: u64,
@@ -750,7 +791,7 @@ fn queue_video(item: &Value) -> Option<&Value> {
     })
 }
 
-fn parse_following(response: &Value, seed: &str) -> Result<Vec<SavedTrack>> {
+fn parse_following(response: &Value, seed: &str) -> Result<Vec<Arc<SavedTrack>>> {
     let items = response.pointer(concat!(
         "/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/",
         "watchNextTabbedResultsRenderer/tabs"
@@ -778,14 +819,16 @@ fn parse_following(response: &Value, seed: &str) -> Result<Vec<SavedTrack>> {
     Ok(tracks
         .filter_map(queue_song)
         .filter(|track| seen.insert(track.id))
+        .map(Arc::new)
         .collect())
 }
 
-fn parse_descriptions(response: &Value) -> Vec<SavedTrack> {
+fn parse_descriptions(response: &Value) -> Vec<Arc<SavedTrack>> {
     let items = response.get("queueDatas").and_then(Value::as_array);
     let items = items.into_iter().flatten();
     items
         .filter_map(|item| queue_song(queue_video(item.get("content")?)?))
+        .map(Arc::new)
         .collect()
 }
 
@@ -813,20 +856,24 @@ fn queue_song(r: &Value) -> Option<SavedTrack> {
     // Videos say "Artist • 34 mi de visualizações • 104 mil marcações".
     let byline = r.pointer("/longBylineText/runs").and_then(Value::as_array);
     let byline = page::parts(byline.map_or(&[], Vec::as_slice));
-    let is_album = |part: &&page::Part| part.pages.iter().any(|p| p.kind == PageKind::Album);
-    let album = byline.iter().find(is_album);
-    Some(SavedTrack {
+    let mut track = SavedTrack {
         id: video_key(id),
         youtube_id: Some(id.to_owned()),
         title: title.into_owned(),
         artist: artist.into_owned(),
-        album: album.map(|part| part.text.clone()).unwrap_or_default(),
         cover: r.pointer("/thumbnail/thumbnails").and_then(artwork),
         duration,
         kind: page::kind(r.get("navigationEndpoint")).unwrap_or(Kind::Video),
-        pages: byline.into_iter().flat_map(|part| part.pages).collect(),
         ..Default::default()
-    })
+    };
+    for part in byline {
+        let is_album = part.pages.iter().any(|page| page.kind == PageKind::Album);
+        if is_album && track.album.is_empty() {
+            track.album = part.text;
+        }
+        track.pages.extend(part.pages);
+    }
+    Some(track)
 }
 
 fn song_candidate(r: &Value) -> Option<Candidate<'_>> {
@@ -1459,6 +1506,35 @@ mod tests {
             pages,
             [(PageKind::Artist, "Príncipe"), (PageKind::Album, "Londres")]
         );
+    }
+
+    #[test]
+    fn a_refusal_of_the_address_is_told_from_other_errors() {
+        let decode = |status: u16, headers: &[(header::HeaderName, &'static str)]| {
+            let headers = headers.iter().cloned();
+            let headers =
+                headers.map(|(name, value)| (name, header::HeaderValue::from_static(value)));
+            decode(&Reply {
+                status: StatusCode::from_u16(status).unwrap(),
+                headers: headers.collect(),
+                body: "{}".into(),
+            })
+        };
+        assert!(decode(200, &[]).is_ok());
+        let reason = |result: Result<Value>| result.unwrap_err().downcast::<AudioUnavailable>();
+        assert!(matches!(
+            reason(decode(403, &[])),
+            Ok(AudioUnavailable::VerificationRequired)
+        ));
+        for (headers, seconds) in [(&[][..], 300), (&[(header::RETRY_AFTER, "7")], 7)] {
+            assert!(matches!(
+                reason(decode(429, headers)),
+                Ok(AudioUnavailable::RateLimited(delay)) if delay.as_secs() == seconds
+            ));
+        }
+        for status in [400, 404, 500] {
+            assert!(reason(decode(status, &[])).is_err());
+        }
     }
 
     #[test]

@@ -50,6 +50,7 @@ pub const DOWNLOADED: &str = "\u{F028}";
 pub const TRASH: &str = "\u{E4A6}";
 pub const PLUS: &str = "\u{E3D4}";
 pub const CHECK: &str = "\u{E182}";
+pub const CIRCLE: &str = "\u{E18A}";
 pub const DOTS_THREE: &str = "\u{E208}";
 pub const X: &str = "\u{E4F6}";
 pub const SHIELD_CHECK: &str = "\u{E40C}";

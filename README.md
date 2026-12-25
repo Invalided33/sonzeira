@@ -27,7 +27,7 @@ sem anúncios. Favoritas, playlists e downloads ficam só no aparelho.
 - Abre a página de cada artista, com as mais tocadas, álbuns, singles, clipes,
   shows e artistas parecidos.
 - Abre a página de cada podcast. Um episódio continua de onde você parou e emenda
-  no seguinte.
+  no seguinte. Os que você já ouviu aparecem em outra cor.
 - Segue artistas, canais e podcasts, que ficam numa aba da Biblioteca.
 - Toca a faixa inteira no melhor áudio que o YouTube oferece sem conta Premium.
 - Continua com uma rádio a partir da música escolhida.
@@ -46,7 +46,8 @@ quando o Android pedir.
 
 **Windows 64 bits:** baixe `Sonzeira-windows-x64.exe` para uma pasta sua, como
 Documentos, e abra. O arquivo não tem assinatura digital, por isso o Windows pode
-avisar que não conhece o autor.
+avisar que não conhece o autor. O app abre maximizado. <kbd>F11</kbd> põe em tela cheia
+ou sai dela, e ele volta a abrir como ficou.
 
 **Linux e macOS:** devem funcionar [compilando](#compilar), mas não foram testados.
 
@@ -92,8 +93,13 @@ lista longa chega antes de a pessoa alcançar o fim. O leitor está em
 
 Os episódios tocam na ordem em que a página do podcast os mostra. Um episódio
 aberto de outro lugar, como a busca, segue a ordem da playlist do programa, que às
-vezes é a contrária. O app guarda onde a pessoa está em cada um. Os que não acabaram
-ficam em "Continuar ouvindo", no Início, até o fim ou até alguém marcar como ouvido.
+vezes é a contrária.
+
+O app guarda onde a pessoa está em cada episódio. Os que não acabaram ficam em
+"Continuar ouvindo", no Início. O X de cada um só o tira dali: ele não conta como
+ouvido e continua do mesmo ponto se tocar de novo. Conta como ouvido o episódio que
+tocou até o fim e o que a pessoa marcou no menu. Nada mais decide isso, nem ter parado
+perto do fim. Os ouvidos aparecem em outra cor em todas as listas.
 
 ### Áudio
 
@@ -127,7 +133,7 @@ pedaço ([`src/storage.rs`](src/storage.rs)).
 
 ### Desempenho
 
-Tocar música deve gastar pouca bateria. Três coisas cuidam disso:
+Tocar música deve gastar pouca bateria. Quatro coisas cuidam disso:
 
 - **Pacotes inteiros.** O decodificador enche uma fila de um segundo e dorme até
   metade dela tocar. O som passa por ela em blocos, nunca amostra por amostra.
@@ -136,7 +142,12 @@ Tocar música deve gastar pouca bateria. Três coisas cuidam disso:
   canais e a troca da taxa de amostragem ([`src/simd.rs`](src/simd.rs)), e a cor
   principal das capas ([`src/cover.rs`](src/cover.rs)). O mesmo código vira NEON no
   celular e SSE no computador.
-- **Tela parada.** A interface só é desenhada de novo quando algo nela muda.
+- **Tela parada.** A interface só é desenhada de novo quando algo nela muda, e monta
+  só o que está à vista.
+- **Sem cópias à toa.** Uma música está em vários lugares ao mesmo tempo: na lista, na
+  fila, no player, na biblioteca. Na memória ela é uma só
+  ([`src/models.rs`](src/models.rs)). O Clippy recusa clones que sobram, e um teste
+  percorre as telas e falha se alguma copiar uma música.
 
 | Num Ryzen 7 5700X3D | Laço comum | `std::simd` |
 |---|---|---|
@@ -152,17 +163,23 @@ SIMD. Nesse computador, um segundo de música leva 2 ms em Opus e 0,5 ms em AAC.
 
 Em alguns endereços, muitas vezes o Wi-Fi de casa, o YouTube responde
 `LOGIN_REQUIRED` a toda música. O app tenta estes caminhos em ordem e lembra qual
-funcionou, por 30 minutos ou até o aparelho trocar de rede:
+funcionou, por 30 minutos ou até o aparelho trocar de rede ([`src/source.rs`](src/source.rs)):
 
 1. **TCP**, como qualquer cliente HTTPS.
 2. **HTTP/3** ([`src/http3.rs`](src/http3.rs)). Em dezembro de 2026 o YouTube
    aceitava por QUIC o que recusava por TCP no mesmo endereço.
-3. **Um túnel WireGuard** até o Cloudflare WARP ([`src/tunnel.rs`](src/tunnel.rs)),
-   usado só para o áudio. Roda dentro do app, sem root nem `VpnService`, e não
-   afeta outros apps. Fica desligado até a pessoa aceitar os termos da Cloudflare,
-   no escudo ao lado do botão de atualizar.
+3. **Um túnel WireGuard** até o Cloudflare WARP ([`src/tunnel.rs`](src/tunnel.rs)).
+   Roda dentro do app, sem root nem `VpnService`, e não afeta outros apps. Fica
+   desligado até a pessoa aceitar os termos da Cloudflare, no escudo ao lado do botão
+   de atualizar.
 
-Os dois desvios dependem do que o YouTube aceita, e isso pode mudar.
+Outra recusa é a da busca, que o YouTube nega por um tempo (`403` ou `429`) a um
+endereço que perguntou demais. A busca, as páginas e a rádio então vão direto ao túnel,
+se ele estiver ligado, e só voltam a perguntar pela rede em uso depois do mesmo prazo.
+Insistir faria a recusa durar mais. Com o túnel desligado, o app diz que o YouTube
+bloqueou a rede e oferece ligá-lo.
+
+Os desvios dependem do que o YouTube aceita, e isso pode mudar.
 
 ### Atualização
 
@@ -249,6 +266,7 @@ projeto. Com outro, uma atualização seria instalada como um segundo app, vazio
 
 ```bash
 cargo test --lib                            # inclui a interface, sem janela nem rede
+cargo clippy --all-targets --all-features   # erros comuns e clones que sobram
 cargo run --example smoke                   # catálogo e busca de verdade
 cargo run --example smoke -- "evidências"   # o que a busca lista
 cargo run --example radio -- J7p4bzqLvCw    # rádio de um vídeo

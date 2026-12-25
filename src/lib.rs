@@ -1,4 +1,8 @@
 #![feature(portable_simd)]
+#![deny(clippy::redundant_clone)]
+#![deny(clippy::clone_on_copy)]
+#![warn(clippy::clone_on_ref_ptr)]
+#![warn(clippy::unnecessary_to_owned)]
 
 //! Sonzeira — a Rust/egui music player: browse, search, play, favorite,
 //! download and build playlists. The crate and the Android package keep its
@@ -44,10 +48,12 @@ pub const NAME: &str = "Sonzeira";
 pub static ANDROID_APP: std::sync::OnceLock<android_activity::AndroidApp> =
     std::sync::OnceLock::new();
 
-/// Shared window configuration.
+/// Shared window configuration. On a computer, the window starts as large as
+/// the screen, and gets the size here when the listener makes it smaller.
 pub fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_maximized(true)
             .with_inner_size([1040.0, 720.0])
             .with_min_inner_size([760.0, 520.0])
             .with_title(NAME)

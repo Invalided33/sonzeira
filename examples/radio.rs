@@ -1,5 +1,11 @@
 //! Print the YouTube Music "Up next" queue. Defaults to Blinding Lights.
 //! Run with `cargo run --example radio -- J7p4bzqLvCw`.
+
+#![deny(clippy::redundant_clone)]
+#![deny(clippy::clone_on_copy)]
+#![warn(clippy::clone_on_ref_ptr)]
+#![warn(clippy::unnecessary_to_owned)]
+
 use esound_rs::http;
 use esound_rs::youtube::Innertube;
 

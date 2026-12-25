@@ -37,8 +37,8 @@ const NOTIFICATION_ID: i32 = 1337;
 // ------------------------------------------------------------------------
 
 struct Inner {
-    session: Option<GlobalObj>,
-    notif_mgr: Option<GlobalObj>,
+    /// The session and the notification manager.
+    objects: Option<(GlobalObj, GlobalObj)>,
     /// Kept alive so the broadcast receiver stays registered.
     _receiver: Option<BroadcastReceiver>,
     last: Option<Snapshot>,
@@ -47,6 +47,14 @@ struct Inner {
     /// service. Flipped in `set_state` when playback begins and
     /// cleared on `hide()`.
     service_running: bool,
+}
+
+impl Inner {
+    /// Share them, to talk to Android without holding the lock.
+    fn objects(&self) -> Option<(GlobalObj, GlobalObj)> {
+        let (session, notif_mgr) = self.objects.as_ref()?;
+        Some((Arc::clone(session), Arc::clone(notif_mgr)))
+    }
 }
 
 static STATE: OnceLock<Arc<Mutex<Inner>>> = OnceLock::new();
@@ -104,8 +112,7 @@ pub fn init() -> Result<()> {
     let (tx, rx) = channel::<MediaEvent>();
     let _ = EVENT_TX.set(Mutex::new(tx.clone()));
     let state = Arc::new(Mutex::new(Inner {
-        session: None,
-        notif_mgr: None,
+        objects: None,
         _receiver: None,
         last: None,
         posted: false,
@@ -147,8 +154,7 @@ pub fn init() -> Result<()> {
         Ok((session, notif_mgr, receiver)) => {
             {
                 let mut g = state.lock().unwrap();
-                g.session = Some(session);
-                g.notif_mgr = Some(notif_mgr);
+                g.objects = Some((session, notif_mgr));
                 g._receiver = Some(receiver);
             }
             let _ = STATE.set(state);
@@ -225,14 +231,12 @@ pub fn set_state(snap: Snapshot) {
         return;
     };
     let mut guard = state.lock().unwrap();
-    if guard.session.is_none() || guard.notif_mgr.is_none() {
+    let Some((session, notif_mgr)) = guard.objects() else {
         return;
-    }
+    };
     if guard.service_running && guard.last.as_ref() == Some(&snap) {
         return;
     }
-    let session = guard.session.as_ref().unwrap().clone();
-    let notif_mgr = guard.notif_mgr.as_ref().unwrap().clone();
     let needs_full_update = guard.last.as_ref().is_none_or(|p| !p.same_metadata(&snap));
     let needs_service_start = !guard.service_running;
     let needs_notification = needs_service_start
@@ -330,25 +334,22 @@ pub fn hide() {
     guard.last = None;
     let was_service_running = guard.service_running;
     guard.service_running = false;
-    let session = guard.session.as_ref().cloned();
-    let notif_mgr = guard.notif_mgr.as_ref().cloned();
+    let objects = guard.objects();
     drop(guard);
 
     let _: std::result::Result<(), JniError> = jni_with_env(|env| {
         if was_service_running {
             stop_service(env)?;
         }
-        if let Some(nm) = &notif_mgr {
+        if let Some((session, notif_mgr)) = &objects {
             env.call_method(
-                nm.as_ref(),
+                notif_mgr.as_ref(),
                 jni_str!("cancel"),
                 jni_sig!("(I)V"),
                 &[JValue::Int(NOTIFICATION_ID)],
             )?;
-        }
-        if let Some(sess) = &session {
             env.call_method(
-                sess.as_ref(),
+                session.as_ref(),
                 jni_str!("setActive"),
                 jni_sig!("(Z)V"),
                 &[JValue::Bool(false)],
@@ -909,23 +910,18 @@ fn publish_playback(moved: bool) {
         return;
     };
     let mut guard = state.lock().unwrap();
-    let Some(mut snap) = guard.last.clone() else {
+    let Some((session, notif_mgr)) = guard.objects() else {
         return;
     };
-    if snap.playing == playing && !moved {
+    let Some(last) = &mut guard.last else {
+        return;
+    };
+    if last.playing == playing && !moved {
         return;
     }
-    snap.playing = playing;
-    snap.position_ms = position.as_millis() as u64;
-    let session = match guard.session.as_ref() {
-        Some(s) => s.clone(),
-        None => return,
-    };
-    let notif_mgr = match guard.notif_mgr.as_ref() {
-        Some(n) => n.clone(),
-        None => return,
-    };
-    guard.last = Some(snap.clone());
+    last.playing = playing;
+    last.position_ms = position.as_millis() as u64;
+    let snap = last.clone();
     drop(guard);
 
     let _ = jni_with_env(|env| -> Result<(), JniError> {
@@ -1003,9 +999,9 @@ fn push_metadata(env: &mut Env, session: &GlobalObj, snap: &Snapshot) -> Result<
     let k_display_title = key(env, jni_str!("METADATA_KEY_DISPLAY_TITLE"))?;
     let k_display_subtitle = key(env, jni_str!("METADATA_KEY_DISPLAY_SUBTITLE"))?;
 
-    let v_title = env.new_string(&snap.title)?;
-    let v_artist = env.new_string(&snap.artist)?;
-    let v_album = env.new_string(snap.album.as_deref().unwrap_or(""))?;
+    let v_title = env.new_string(&snap.track.title)?;
+    let v_artist = env.new_string(&snap.track.artist)?;
+    let v_album = env.new_string(&snap.track.album)?;
 
     put_string(env, &builder, &k_title, v_title.as_ref())?;
     put_string(env, &builder, &k_artist, v_artist.as_ref())?;
@@ -1210,8 +1206,8 @@ fn build_notification<'a>(
         ],
     )?;
 
-    let title = env.new_string(&snap.title)?;
-    let text = env.new_string(&snap.artist)?;
+    let title = env.new_string(&snap.track.title)?;
+    let text = env.new_string(&snap.track.artist)?;
     chain_set_charseq(env, &builder, jni_str!("setContentTitle"), title.as_ref())?;
     chain_set_charseq(env, &builder, jni_str!("setContentText"), text.as_ref())?;
 

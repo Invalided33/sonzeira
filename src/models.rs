@@ -4,15 +4,23 @@
 //! song, from Deezer or YouTube, into a [`SavedTrack`]. The player, the library,
 //! playlists and downloads use only that, so nothing on disk depends on a live
 //! API.
+//!
+//! A track has a dozen texts and is in many places at once, such as a list, the
+//! queue, the player and the library. All of them share it as an
+//! `Arc<SavedTrack>`. The types that hold lists do not implement `Clone`, so
+//! nobody copies one by accident. `Arc::make_mut` does copy, without a word, as
+//! soon as anybody else has the track, too.
 
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Deezer network shapes (public API: https://api.deezer.com)
 // ---------------------------------------------------------------------------
 
 /// A paged list wrapper (`{ "data": [...], "total": n, "next": url }`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct DzList<T> {
     #[serde(default = "Vec::new")]
     pub data: Vec<T>,
@@ -32,7 +40,7 @@ impl<T> Default for DzList<T> {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct DzArtist {
     #[serde(default)]
     pub id: u64,
@@ -54,7 +62,7 @@ pub struct DzArtist {
     pub nb_fan: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct DzAlbum {
     #[serde(default)]
     pub id: u64,
@@ -82,7 +90,7 @@ pub struct DzAlbum {
     pub genres: Option<DzList<DzGenre>>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct DzTrack {
     #[serde(default)]
     pub id: u64,
@@ -103,7 +111,7 @@ pub struct DzTrack {
     pub album: Option<DzAlbum>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct DzGenre {
     #[serde(default)]
     pub id: i64,
@@ -118,7 +126,7 @@ pub struct DzGenre {
 }
 
 /// `GET /chart` response.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct DzChart {
     #[serde(default)]
     pub tracks: DzList<DzTrack>,
@@ -223,11 +231,10 @@ impl SavedTrack {
         clock(self.duration)
     }
 
-    pub fn is_downloaded(&self) -> bool {
-        self.local_path
-            .as_ref()
-            .map(|p| std::path::Path::new(p).exists())
-            .unwrap_or(false)
+    /// Its audio, as long as that is on this device.
+    pub fn file(&self) -> Option<&Path> {
+        let path = self.local_path.as_deref().map(Path::new);
+        path.filter(|path| path.is_file())
     }
 }
 
@@ -295,7 +302,7 @@ pub enum Link {
     Album(u64),
     Page(PageLink),
     /// Whoever made this recording.
-    Maker(Box<SavedTrack>),
+    Maker(Arc<SavedTrack>),
 }
 
 /// How the picture of an entry is cut.
@@ -334,7 +341,7 @@ impl From<DzAlbum> for Card {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
-    Track(SavedTrack, Shape),
+    Track(Arc<SavedTrack>, Shape),
     Card(Card),
 }
 
@@ -346,7 +353,7 @@ impl Item {
         }
     }
 
-    pub fn into_track(self) -> Option<SavedTrack> {
+    pub fn into_track(self) -> Option<Arc<SavedTrack>> {
         match self {
             Self::Track(track, _) => Some(track),
             Self::Card(_) => None,
@@ -371,22 +378,23 @@ pub enum Layout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rest {
     pub service: &'static str,
-    pub token: String,
+    pub token: Arc<str>,
 }
 
-/// What plays after the last track that is known.
+/// What plays after the last track that is known. The queue is looked at in
+/// every frame, and a copy of this only counts references.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Follow {
     #[default]
     Nothing,
     /// The rest of this playlist.
-    List(String),
+    List(Arc<str>),
     /// The rest of a page, in the order that the listener sees. The playlist of
     /// a podcast often has another one.
     Page {
         rest: Rest,
         /// What the page says about all of its tracks.
-        common: Box<SavedTrack>,
+        common: Arc<SavedTrack>,
     },
     /// Others that go with it. A list that has this only offers a choice, so
     /// the tracks below the chosen one do not follow.
@@ -395,10 +403,10 @@ pub enum Follow {
 
 impl Follow {
     /// More of the page is known now, and it goes on there.
-    pub fn advance(&mut self, next: Option<Rest>) {
+    pub fn advance(&mut self, next: Option<&Rest>) {
         if let Self::Page { rest, .. } = self {
             match next {
-                Some(next) => *rest = next,
+                Some(next) => rest.clone_from(next),
                 None => *self = Self::Nothing,
             }
         }
@@ -406,7 +414,7 @@ impl Follow {
 }
 
 /// Entries that belong together.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Shelf {
     pub title: String,
     pub layout: Layout,
@@ -418,7 +426,7 @@ pub struct Shelf {
 }
 
 impl Shelf {
-    pub fn of_tracks(title: &str, tracks: Vec<SavedTrack>, follow: Follow) -> Self {
+    pub fn of_tracks(title: &str, tracks: Vec<Arc<SavedTrack>>, follow: Follow) -> Self {
         let item = |track| Item::Track(track, Shape::Square);
         Self {
             title: title.into(),
@@ -437,7 +445,14 @@ impl Shelf {
         }
     }
 
-    pub fn tracks(&self) -> impl Iterator<Item = &SavedTrack> {
+    /// More of the list is known now, and it goes on there.
+    pub fn go_on(&mut self, items: Vec<Item>, rest: Option<Rest>) {
+        self.items.extend(items);
+        self.follow.advance(rest.as_ref());
+        self.rest = rest;
+    }
+
+    pub fn tracks(&self) -> impl Iterator<Item = &Arc<SavedTrack>> {
         self.items.iter().filter_map(|item| match item {
             Item::Track(track, _) => Some(track),
             Item::Card(_) => None,
@@ -446,7 +461,7 @@ impl Shelf {
 }
 
 /// An artist, an album, a podcast or anything else that is made of shelves.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Page {
     /// Without one, the page is only a list.
     pub link: Option<PageLink>,
@@ -461,26 +476,28 @@ pub struct Page {
     pub by: Vec<(String, Option<Link>)>,
     pub shelves: Vec<Shelf>,
     /// What all tracks of the page have in common. Their rows leave it out.
-    pub common: SavedTrack,
+    pub common: Arc<SavedTrack>,
 }
 
 /// A user playlist stored locally (no account required).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: u64,
     pub name: String,
-    pub tracks: Vec<SavedTrack>,
+    pub tracks: Vec<Arc<SavedTrack>>,
 }
 
 /// What a search has found, by the tabs that show it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct SearchResults {
-    pub tracks: Vec<SavedTrack>,
+    pub tracks: Vec<Arc<SavedTrack>>,
     /// What YouTube has for the query besides music.
-    pub videos: Vec<SavedTrack>,
+    pub videos: Vec<Arc<SavedTrack>>,
     pub artists: Vec<Shelf>,
     pub albums: Vec<Shelf>,
     pub podcasts: Vec<Shelf>,
+    /// Why the songs are not from YouTube, if so.
+    pub without_youtube: Option<anyhow::Error>,
 }
 
 /// How long an episode goes on, in seconds. The service also only counts whole

@@ -4,18 +4,23 @@
 //! `cargo run --example youtube -- --network` tells how YouTube treats this
 //! network over TCP and over HTTP/3.
 //! `cargo run --release --example youtube -- --tunnel` checks whether
-//! YouTube still accepts songs through the tunnel. It registers a temporary
-//! Cloudflare WARP device, which accepts
+//! YouTube still answers through the tunnel, and accepts songs there. It
+//! registers a temporary Cloudflare WARP device, which accepts
 //! <https://www.cloudflare.com/application/terms/>, and deletes it at the end.
 //! To inspect the recording selected independently of playback restrictions:
 //! `cargo run --example youtube -- --match-only "The Weeknd" "Blinding Lights" 202`
+
+#![deny(clippy::redundant_clone)]
+#![deny(clippy::clone_on_copy)]
+#![warn(clippy::clone_on_ref_ptr)]
+#![warn(clippy::unnecessary_to_owned)]
 
 use anyhow::{Context, ensure};
 use esound_rs::audio::Audio;
 use esound_rs::deezer::Deezer;
 use esound_rs::models::SavedTrack;
 use esound_rs::source::{GrowingBuffer, YouTubeSource};
-use esound_rs::youtube::Innertube;
+use esound_rs::youtube::{Innertube, SearchKind};
 use esound_rs::{http, tunnel};
 use std::time::{Duration, Instant};
 
@@ -105,12 +110,21 @@ async fn check_tunnel(http: &reqwest::Client, profile: tunnel::Profile) -> anyho
         println!("{line}");
     }
     ensure!(failed == 0, "{failed} songs refused through the tunnel");
+
+    let track = chart.first().context("empty chart")?;
+    let query = format!("{} {}", track.artist, track.title);
+    let songs = tunnelled.find(&query, SearchKind::Songs).await?;
+    let radio = tunnelled.following(songs.first().context("no song")?, None);
+    let (radio, shows) = (radio.await?.len(), tunnelled.shows().await?.items.len());
+    println!(
+        "tunnel: {} songs found, {radio} in the radio of the first one, {shows} podcasts",
+        songs.len()
+    );
     drop(route);
 
     // Now the way the app does it, including a jump close to the end.
     let yt = YouTubeSource::new(http.clone())?;
     yt.set_tunnel(Some(profile));
-    let track = chart.first().context("empty chart")?;
     check_stream(&yt, track).await
 }
 

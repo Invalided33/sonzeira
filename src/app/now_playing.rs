@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::lyrics::{Line, Lyrics, line_at};
-use egui::{Align, Align2, FontId, Layout, UiBuilder, pos2, vec2};
+use egui::{Align, Align2, Layout, UiBuilder, pos2, vec2};
 
 /// The lyrics stay where the listener scrolled them for this many seconds.
 const BROWSE: f64 = 3.0;
@@ -46,6 +46,9 @@ pub(super) struct NowPlaying {
     /// Main colour of the cover, on its way from the previous song's.
     tint: Option<[f32; 3]>,
     pub lyrics: HashMap<u64, LyricsState>,
+    lines: Lines,
+    /// As in the rest of the app, but made for lists on a colored background.
+    style: Option<Arc<egui::Style>>,
     /// The song and line that the lyrics last scrolled to. Within a song they
     /// glide, and otherwise start in the right place.
     followed: Option<(u64, usize)>,
@@ -65,6 +68,8 @@ impl Default for NowPlaying {
             slide: 0.0,
             tint: None,
             lyrics: HashMap::new(),
+            lines: Lines::default(),
+            style: None,
             followed: None,
             browsed: None,
             screen_on: false,
@@ -137,6 +142,64 @@ impl NowPlaying {
     }
 }
 
+/// The size of each line of lyrics or notes. Those out of sight take their
+/// place without being laid out in every frame.
+#[derive(Default)]
+struct Lines {
+    /// The song, and the width that there is.
+    of: (u64, f32),
+    sizes: Vec<Vec2>,
+}
+
+impl Lines {
+    fn begin(&mut self, song: u64, width: f32) {
+        if self.of != (song, width) {
+            self.of = (song, width);
+            self.sizes.clear();
+        }
+    }
+
+    /// Line `i`, with a margin above and below it. One that can be tapped is as
+    /// wide as the list.
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        (text, font, color): (&str, FontId, Color32),
+        margin: f32,
+        sense: Sense,
+    ) -> egui::Response {
+        let width = ui.available_width();
+        let layout = |ui: &egui::Ui| {
+            let mut text = plain(text, font.clone(), color);
+            text.wrap.max_width = width;
+            ui.painter().layout_job(text)
+        };
+        if i == self.sizes.len() {
+            self.sizes.push(layout(ui).size());
+        }
+        let known = self.sizes[i];
+        let (width, role) = if sense.senses_click() {
+            (width, egui::Role::Button)
+        } else {
+            (known.x, egui::Role::Label)
+        };
+        let (place, line) = ui.allocate_exact_size(vec2(width, known.y + 2.0 * margin), sense);
+        line.widget_info(|| egui::WidgetInfo::labeled(role, ui.is_enabled(), text));
+        if ui.is_rect_visible(place) {
+            let text = layout(ui);
+            // The font for its script may have arrived just now.
+            if text.size() != known {
+                self.of = Default::default();
+                ui.ctx().request_repaint();
+            }
+            ui.painter()
+                .galley(place.min + vec2(0.0, margin), text, color);
+        }
+        line
+    }
+}
+
 /// Cover most of the distance to `target` in a tenth of a second.
 fn approach(ctx: &egui::Context, value: &mut f32, target: f32, precision: f32) {
     if (*value - target).abs() <= precision {
@@ -166,6 +229,8 @@ fn child(ui: &mut egui::Ui, rect: Rect, layout: Layout) -> egui::Ui {
 
 pub(super) fn gradient(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
     let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(4);
+    mesh.reserve_triangles(2);
     mesh.colored_vertex(rect.left_top(), top);
     mesh.colored_vertex(rect.right_top(), top);
     mesh.colored_vertex(rect.left_bottom(), bottom);
@@ -213,12 +278,14 @@ impl EsoundApp {
         }
         if self.now_playing.closed >= 1.0 {
             self.now_playing.tint = None;
+            self.now_playing.style = None;
             return;
         }
         self.load_lyrics(playback);
         // Have the next cover ready for a swipe.
-        let next = self.queue.next().and_then(|track| track.cover.clone());
-        self.load_cover(next.as_deref());
+        if let Some(next) = self.queue.next().map(Arc::clone) {
+            self.load_cover(next.cover.as_deref());
+        }
 
         let sheet = screen.translate(vec2(0.0, self.now_playing.closed * screen.height()));
         let ui = &mut ui.new_child(UiBuilder::new().id_salt("now_playing").max_rect(sheet));
@@ -228,8 +295,14 @@ impl EsoundApp {
             ui.make_persistent_id("sheet"),
             Sense::click_and_drag(),
         );
-        // It assumes that lists have a plain background.
-        ui.spacing_mut().scroll.fade.strength = 0.0;
+        // It assumes that lists have a plain background. One other style serves
+        // for as long as the sheet is open.
+        let style = self.now_playing.style.get_or_insert_with(|| {
+            let mut style = egui::Style::clone(ui.style());
+            style.spacing.scroll.fade.strength = 0.0;
+            Arc::new(style)
+        });
+        ui.set_style(Arc::clone(style));
 
         let tint = self
             .load_cover(playback.track.cover.as_deref())
@@ -248,12 +321,19 @@ impl EsoundApp {
         let mut main = (sheet - insets(ui.ctx())).shrink2(vec2(20.0, 0.0));
         main.max.y -= 8.0;
         let mut side = main;
+        // What is above and below the cover. The name of an episode takes more
+        // than a line.
+        let is_episode = playback.track.kind == Kind::Episode;
+        let (header, scrubber, transport) = (52.0, 46.0, 72.0);
+        let title = if is_episode { 66.0 } else { 58.0 };
         if wide {
-            main.max.x = main.left() + (main.width() * 0.44).min(480.0);
+            // As wide as a square cover gets, if that is enough for the rest.
+            let cover = main.height() - header - title - 6.0 - scrubber - transport;
+            main.max.x = main.left() + (main.width() * 0.44).min(cover.max(480.0));
             side.min.x = main.right() + 32.0;
             side.min.y += 6.0;
         }
-        let header = cut_top(&mut main, 52.0);
+        let header = cut_top(&mut main, header);
         let switch = if wide {
             cut_top(&mut side, 42.0)
         } else {
@@ -261,11 +341,9 @@ impl EsoundApp {
             main.max.y -= 6.0;
             switch
         };
-        let transport = cut_bottom(&mut main, 72.0);
-        let scrubber = cut_bottom(&mut main, 46.0);
-        // The name of an episode takes more than a line.
-        let is_episode = playback.track.kind == Kind::Episode;
-        let title = cut_bottom(&mut main, if is_episode { 66.0 } else { 58.0 });
+        let transport = cut_bottom(&mut main, transport);
+        let scrubber = cut_bottom(&mut main, scrubber);
+        let title = cut_bottom(&mut main, title);
         main.max.y -= 6.0;
 
         // On a phone held sideways, the cover gets too small to be worth it.
@@ -302,14 +380,9 @@ impl EsoundApp {
             return;
         }
         self.now_playing.lyrics.insert(id, LyricsState::Loading);
-        // The player knows the file that a radio song was found in.
-        let playing = self.player.as_ref().and_then(|p| p.current.as_ref());
-        let mut track = playing
-            .filter(|track| track.id == id)
-            .unwrap_or(&playback.track)
-            .clone();
-        track.duration = playback.total.as_secs_f32().round() as u32;
-        self.engine.fetch_lyrics(track);
+        let length = playback.total.as_secs_f32().round() as u32;
+        self.engine
+            .fetch_lyrics(Arc::clone(&playback.track), length);
     }
 
     /// Pull the sheet down to close it, or swipe to change the song.
@@ -362,58 +435,50 @@ impl EsoundApp {
     fn player_header(&mut self, ui: &mut egui::Ui, rect: Rect, playback: &Playback) {
         // Line up the glyphs, and not their touch targets, with the cover.
         let row = rect.expand2(vec2(10.0, 0.0));
-        let mut left = child(ui, row, Layout::left_to_right(Align::Center));
-        if Self::icon_button(&mut left, icons::CARET_DOWN, 44.0, theme::TEXT, "Fechar").clicked() {
+        let button = |align, icon, name| {
+            let size = Vec2::splat(44.0);
+            let place = Align2([align, Align::Center]).align_size_within_rect(size, row);
+            let button = ui.interact(place, ui.make_persistent_id(name), Sense::click());
+            Self::button_icon(ui, button, icon, theme::TEXT, name).clicked()
+        };
+        if button(Align::Min, icons::CARET_DOWN, "Fechar") {
             self.now_playing.open = false;
         }
-        let mut right = child(ui, row, Layout::right_to_left(Align::Center));
-        if Self::icon_button(
-            &mut right,
-            icons::DOTS_THREE,
-            44.0,
-            theme::TEXT,
-            "Mais opções",
-        )
-        .clicked()
-        {
-            self.menu = Some(playback.track.clone());
+        if button(Align::Max, icons::DOTS_THREE, "Mais opções") {
+            self.menu = Some(Arc::clone(&playback.track));
         }
-        let text = Rect::from_center_size(rect.center(), vec2(rect.width() - 88.0, 36.0));
-        let mut text = child(ui, text, Layout::top_down(Align::Center));
-        text.spacing_mut().item_spacing.y = 1.0;
-        for line in [
-            RichText::new("Tocando de")
-                .size(12.0)
-                .color(Color32::from_white_alpha(190)),
-            RichText::new(&self.source).font(theme::bold(14.0)),
-        ] {
-            text.add(egui::Label::new(line).truncate().selectable(false));
-        }
+        let place = Rect::from_center_size(rect.center(), vec2(rect.width() - 88.0, 36.0));
+        let dim = Color32::from_white_alpha(190);
+        let texts = [
+            plain("Tocando de", FontId::proportional(12.0), dim),
+            plain(&self.source, theme::bold(14.0), theme::TEXT),
+        ];
+        let texts = texts.map(|text| one_line(ui, text, place.width()));
+        Self::texts(ui, ui.clip_rect(), place, Align::Center, 1.0, texts);
     }
 
     fn song_title(&mut self, ui: &mut egui::Ui, rect: Rect, playback: &Playback, thumbnail: bool) {
         let track = &playback.track;
-        let mut actions = child(
-            ui,
-            rect.with_max_x(rect.right() + 10.0),
-            Layout::right_to_left(Align::Center),
-        );
         let (heart, color, label) = if self.lib.is_favorite(track.id) {
             (icons::HEART_FILLED, theme::ACCENT, "Remover das favoritas")
         } else {
             (icons::HEART_STRAIGHT, theme::TEXT, "Favoritar")
         };
-        let favorite = Self::icon_button(&mut actions, heart, 48.0, color, label);
+        let favorite = rect.with_max_x(rect.right() + 10.0);
+        let favorite = Align2::RIGHT_CENTER.align_size_within_rect(Vec2::splat(48.0), favorite);
+        let favorite = ui.interact(favorite, ui.make_persistent_id("favorite"), Sense::click());
+        let favorite = Self::button_icon(ui, favorite, heart, color, label);
         let mut text = rect.with_max_x(favorite.rect.left() - 8.0);
         let (title, artist) = if thumbnail {
             let cover =
                 Rect::from_center_size(rect.left_center() + vec2(24.0, 0.0), Vec2::splat(48.0));
-            self.paint_cover(ui, track.cover.as_deref(), cover, 8);
+            self.paint_cover(ui, track.cover.as_deref(), cover, 8, Fit::Whole);
             let back = ui.interact(cover, ui.make_persistent_id("thumbnail"), Sense::click());
+            let name = "Ver a capa";
             back.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Ver a capa")
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
             });
-            if back.on_hover_text("Ver a capa").clicked() {
+            if with_tooltip(back, || name).clicked() {
                 self.now_playing.show(Pane::Cover);
             }
             text.min.x = cover.right() + 12.0;
@@ -429,11 +494,13 @@ impl EsoundApp {
             ui,
             text,
             Align::Min,
-            RichText::new(&track.title).font(theme::bold(title)),
+            plain(&track.title, theme::bold(title), theme::TEXT),
             lines,
-            RichText::new(&track.artist)
-                .size(artist)
-                .color(Color32::from_white_alpha(190)),
+            plain(
+                &track.artist,
+                FontId::proportional(artist),
+                Color32::from_white_alpha(190),
+            ),
         );
         if favorite.clicked() {
             self.toggle_favorite(track);
@@ -448,20 +515,13 @@ impl EsoundApp {
             rect.max.y -= 4.0;
             self.lyrics_preview(ui, preview, playback);
         }
-        let square = Vec2::splat(rect.width().min(rect.height()));
-        let url = playback.track.cover.as_deref();
-        let picture = self.sharp_cover(url, square * ui.pixels_per_point());
-        let picture = picture.cloned();
-        let size = match (&picture, playback.track.kind) {
-            // The stills of these are wide, and often say something up to their
-            // edges.
-            (Some(picture), Kind::Episode | Kind::Video) => {
-                let size = picture.size_vec2();
-                size * (rect.size() / size).min_elem()
-            }
-            _ => square,
-        };
         let slide = self.now_playing.slide;
+        let url = playback.track.cover.as_deref();
+        let pixels = rect.size() * ui.pixels_per_point();
+        let picture = self.sharp_cover(url, pixels, Fit::Whole);
+        // As large as it gets here, in the shape that it has.
+        let shape = picture.map_or(Vec2::splat(1.0), |(texture, _)| texture.size_vec2());
+        let size = shape * Fit::Whole.zoom(shape, rect.size());
         let cover = Rect::from_center_size(rect.center() + vec2(slide, 0.0), size);
         let mut ui = child(ui, cover, Layout::default());
         ui.multiply_opacity(1.0 - (slide.abs() / rect.width()).min(1.0));
@@ -472,10 +532,7 @@ impl EsoundApp {
             color: Color32::from_black_alpha(110),
         };
         ui.painter().add(shadow.as_shape(cover, 14));
-        match &picture {
-            Some(picture) => paint_picture(&ui, picture, cover, 14),
-            None => self.paint_cover(&ui, url, cover, 14),
-        }
+        paint_picture(&ui, picture, cover, 14, Fit::Whole);
     }
 
     /// The current line and the next one. The space is there for every song, so
@@ -489,30 +546,26 @@ impl EsoundApp {
         if let Some(line) = lines.get(next) {
             playback.draw_at(ui.ctx(), line.start.as_secs_f32());
         }
-        let open = ui
-            .interact(rect, ui.make_persistent_id("preview"), Sense::click())
-            .on_hover_text("Ver a letra");
-        let mut text = child(
-            ui,
-            rect.with_min_y(rect.top() + 6.0),
-            Layout::top_down(Align::Center),
-        );
-        text.spacing_mut().item_spacing.y = 3.0;
-        for (line, size, alpha) in [
+        let open = ui.interact(rect, ui.make_persistent_id("preview"), Sense::click());
+        let name = "Ver a letra";
+        open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+        let open = with_tooltip(open, || name);
+        let texts = [
             (next.checked_sub(1).map(|i| &lines[i]), 17.0, 255),
             (lines.get(next), 15.0, 165),
-        ] {
+        ];
+        let texts = texts.map(|(line, size, alpha)| {
             let words = match line {
                 Some(line) if !line.text.is_empty() => &line.text,
                 // Nobody sings yet, or for the moment.
                 _ if alpha == 255 => icons::MUSIC_NOTES,
                 _ => " ",
             };
-            let words = RichText::new(words)
-                .font(theme::bold(size))
-                .color(Color32::from_white_alpha(alpha));
-            text.add(egui::Label::new(words).truncate().selectable(false));
-        }
+            let words = plain(words, theme::bold(size), Color32::from_white_alpha(alpha));
+            one_line(ui, words, rect.width())
+        });
+        let place = rect.with_min_y(rect.top() + 6.0);
+        Self::texts(ui, ui.clip_rect(), place, Align::Center, 3.0, texts);
         if open.clicked() {
             self.now_playing.show(Pane::Lyrics);
         }
@@ -550,7 +603,7 @@ impl EsoundApp {
             ui.painter().text(
                 pill.center(),
                 Align2::CENTER_CENTER,
-                format!("{icon}  {label}"),
+                format_args!("{icon}  {label}"),
                 FontId::proportional(15.0),
                 color,
             );
@@ -578,15 +631,17 @@ impl EsoundApp {
                 } else {
                     theme::bold(19.0)
                 };
+                let measured = &mut self.now_playing.lines;
+                measured.begin(id, rect.width());
                 let ui = &mut child(ui, rect, Layout::top_down(Align::Min));
                 theme::scroll_area()
                     .id_salt(("lyrics", id))
                     .auto_shrink(false)
                     .show(ui, |ui| {
                         ui.add_space(12.0);
-                        for line in lines {
-                            let line = RichText::new(line).font(font.clone());
-                            ui.add(egui::Label::new(line).wrap().selectable(false));
+                        for (i, line) in lines.iter().enumerate() {
+                            let line = (&**line, font.clone(), theme::TEXT);
+                            measured.show(ui, i, line, 0.0, Sense::hover());
                         }
                         ui.add_space(24.0);
                     });
@@ -661,13 +716,13 @@ impl EsoundApp {
             player.followed = Some(target);
         }
 
+        player.lines.begin(id, rect.width());
         let mut chosen = None;
         let ui = &mut child(ui, rect, Layout::top_down(Align::Min));
         theme::scroll_area()
             .id_salt(("lyrics", id))
             .auto_shrink(false)
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
                 ui.add_space(12.0);
                 for (i, Line { start, text }) in lines.iter().enumerate() {
                     let text = if text.is_empty() {
@@ -680,26 +735,15 @@ impl EsoundApp {
                         Some(line) if line > i => Color32::from_white_alpha(120),
                         _ => Color32::from_white_alpha(155),
                     };
-                    let text = ui.painter().layout(
-                        text.to_owned(),
-                        theme::bold(23.0),
-                        Color32::PLACEHOLDER,
-                        ui.available_width(),
-                    );
-                    let (row, response) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), text.size().y + 16.0),
-                        Sense::click(),
-                    );
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text.text())
-                    });
-                    ui.painter().galley(row.min + vec2(0.0, 8.0), text, color);
+                    let text = (text, theme::bold(23.0), color);
+                    let line = player.lines.show(ui, i, text, 8.0, Sense::click());
+                    gap(ui, 0.0);
                     if i == target.1
                         && let Some(animation) = scroll
                     {
-                        ui.scroll_to_rect_animation(row, Some(Align::Center), animation);
+                        ui.scroll_to_rect_animation(line.rect, Some(Align::Center), animation);
                     }
-                    if response.clicked() {
+                    if line.clicked() {
                         chosen = Some(*start);
                     }
                 }
@@ -716,16 +760,16 @@ impl EsoundApp {
     // --- queue --------------------------------------------------------
 
     fn queue_pane(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let queue = self.queue.clone();
-        let upcoming = queue.tracks.get(queue.pos + 1..).unwrap_or_default();
+        let (tracks, pos) = (Arc::clone(&self.queue.tracks), self.queue.pos);
+        let upcoming = tracks.get(pos + 1..).unwrap_or_default();
         let ui = &mut child(ui, rect, Layout::top_down(Align::Min));
         if upcoming.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space((rect.height() / 2.0 - 30.0).max(0.0));
-                if queue.fetching {
+                if self.queue.fetching {
                     ui.spinner();
                 }
-                let text = if queue.fetching {
+                let text = if self.queue.fetching {
                     "Buscando recomendações…"
                 } else {
                     "Nada mais na fila"
@@ -737,7 +781,7 @@ impl EsoundApp {
         let mut tapped = None;
         theme::scroll_area()
             // Start from the top again when another song plays.
-            .id_salt(("queue", queue.pos))
+            .id_salt(("queue", pos))
             .auto_shrink(false)
             .show(ui, |ui| {
                 let place = Place {
@@ -752,10 +796,10 @@ impl EsoundApp {
                 });
             });
         match tapped {
-            Some((i, RowTap::Play)) => self.jump_to(queue.pos + 1 + i),
-            Some((i, RowTap::Menu)) => self.menu = Some(upcoming[i].clone()),
+            Some((i, RowTap::Play)) => self.jump_to(pos + 1 + i),
+            Some((i, RowTap::Menu)) => self.menu = Some(Arc::clone(&upcoming[i])),
             Some((i, RowTap::Remove)) => {
-                self.engine.remove_from_queue(queue.pos + 1 + i);
+                self.engine.remove_from_queue(pos + 1 + i);
                 self.queue = self.engine.queue();
                 ui.ctx().request_repaint();
             }

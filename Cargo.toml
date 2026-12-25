@@ -1,6 +1,6 @@
 [package]
 name = "esound-rs"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Music and podcast player for Android and desktop, in Rust and egui"
 license = "0BSD"
@@ -43,7 +43,8 @@ opus-head-sys = "0.1"
 symphonia = { version = "0.5", default-features = false, features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "opt-simd", "pcm", "vorbis", "wav"] }
 # Bounded queue between the decoder and the real-time thread of the output.
 rtrb = "0.3"
-serde = { version = "1.0.229", features = ["derive"] }
+# Tracks are shared in memory. On the disk, each list has them as before.
+serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 # Both come with other crates already. They know the listener's language, and
 # which letters are the same without accents.

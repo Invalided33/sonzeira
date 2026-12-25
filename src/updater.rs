@@ -34,14 +34,14 @@ struct Latest {
     files: HashMap<String, File>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct File {
     size: u64,
     sha256: String,
 }
 
 /// A newer version of the app.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Update {
     pub version: String,
     url: String,
@@ -62,17 +62,17 @@ pub async fn check(http: &reqwest::Client) -> Result<Option<Update>> {
     newer(latest, VERSION, FILE)
 }
 
-fn newer(latest: Latest, current: &str, file: Option<&str>) -> Result<Option<Update>> {
+fn newer(mut latest: Latest, current: &str, file: Option<&str>) -> Result<Option<Update>> {
     let (Some(new), Some(old)) = (parse(&latest.version), parse(current)) else {
         anyhow::bail!("unknown version {:?}", latest.version);
     };
-    let Some((name, file)) = file.and_then(|name| latest.files.get_key_value(name)) else {
+    let Some((name, file)) = file.and_then(|name| latest.files.remove_entry(name)) else {
         return Ok(None);
     };
     Ok((new > old).then(|| Update {
         url: format!("{REPOSITORY}/releases/download/v{}/{name}", latest.version),
         version: latest.version,
-        file: file.clone(),
+        file,
     }))
 }
 

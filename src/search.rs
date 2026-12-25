@@ -13,6 +13,7 @@ use crate::models::{Follow, Item, Kind, Layout, SavedTrack, SearchResults, Shelf
 use crate::youtube::{Innertube, SearchKind};
 use anyhow::Result;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Fails only if neither service has an answer.
 pub async fn search(dz: &Deezer, yt: &Innertube, query: &str) -> Result<SearchResults> {
@@ -84,13 +85,17 @@ async fn songs(dz: &Deezer, yt: &Innertube, query: &str) -> Result<SearchResults
         }
         Err(e) => {
             log::warn!("YouTube search: {e:#}");
-            dz.search(query).await
+            let found = dz.search(query).await?;
+            Ok(SearchResults {
+                without_youtube: Some(e),
+                ..found
+            })
         }
     }
 }
 
 /// What YouTube and YouTube Music play for a query, best match first.
-async fn recordings(yt: &Innertube, query: &str) -> Result<Vec<SavedTrack>> {
+async fn recordings(yt: &Innertube, query: &str) -> Result<Vec<Arc<SavedTrack>>> {
     let (songs, videos) = tokio::join!(
         yt.find(query, SearchKind::Songs),
         yt.find(query, SearchKind::Videos)
@@ -105,15 +110,21 @@ async fn recordings(yt: &Innertube, query: &str) -> Result<Vec<SavedTrack>> {
 
 /// Both lists have the best match first.
 fn take_turns(songs: Vec<String>, videos: Vec<String>) -> Vec<String> {
+    let mut ids = Vec::with_capacity(songs.len() + videos.len());
+    let mut add = |id| {
+        // The lists are short enough to look through them.
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
     let mut videos = videos.into_iter();
-    let mut ids = Vec::new();
     for song in songs {
-        ids.push(song);
-        ids.extend(videos.next());
+        add(song);
+        if let Some(video) = videos.next() {
+            add(video);
+        }
     }
-    ids.extend(videos);
-    let mut seen = HashSet::new();
-    ids.retain(|id| seen.insert(id.clone()));
+    videos.for_each(add);
     ids
 }
 

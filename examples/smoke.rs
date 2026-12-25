@@ -8,6 +8,11 @@
 //! `cargo run --example smoke -- "amor a 3"` prints what the app lists for a
 //! search, with the album of released songs and the id of each video.
 
+#![deny(clippy::redundant_clone)]
+#![deny(clippy::clone_on_copy)]
+#![warn(clippy::clone_on_ref_ptr)]
+#![warn(clippy::unnecessary_to_owned)]
+
 use esound_rs::deezer::Deezer;
 use esound_rs::models::{Item, Link, Shelf};
 use esound_rs::search::search;

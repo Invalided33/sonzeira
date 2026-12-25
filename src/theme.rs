@@ -6,7 +6,7 @@
 //! item, the current track, favorite hearts, and the progress bar fill.
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Stroke};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 // --- palette ----------------------------------------------------------
 
@@ -27,9 +27,13 @@ pub const ACCENT_DIM: Color32 = Color32::from_rgb(58, 44, 87);
 pub const TEXT: Color32 = Color32::from_rgb(240, 240, 244);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(181, 178, 196);
 pub const TEXT_FAINT: Color32 = Color32::from_rgb(149, 146, 166);
+/// What the listener is through with.
+pub const HEARD: Color32 = Color32::from_rgb(138, 194, 166);
 
 pub fn bold(size: f32) -> egui::FontId {
-    egui::FontId::new(size, FontFamily::Name("Fira Bold".into()))
+    // Headings ask for it in every frame. A clone of the name only counts.
+    static BOLD: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("Fira Bold".into()));
+    egui::FontId::new(size, BOLD.clone())
 }
 
 /// The app's icon. Android has the same one in `res`.

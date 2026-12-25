@@ -82,15 +82,17 @@ fn timed_line(line: &str) -> Option<Line> {
 
 /// The lyrics of a song, or `None` if the service does not know it.
 ///
-/// `track.duration` should be the length of the audio that plays. A downloaded
-/// song keeps its lyrics in a file beside it, so they also show up offline.
-pub async fn load(http: &reqwest::Client, track: &SavedTrack) -> Result<Option<Lyrics>> {
-    let file = track
-        .local_path
-        .as_ref()
-        .map(Path::new)
-        .filter(|audio| audio.is_file())
-        .map(|audio| audio.with_extension("lrc"));
+/// `length` is that of the audio that plays, in seconds. If the audio is in a
+/// file, its lyrics are kept in another one beside it, so they also show up
+/// offline.
+pub async fn load(
+    http: &reqwest::Client,
+    yt: &Innertube,
+    track: &SavedTrack,
+    audio: Option<&Path>,
+    length: u32,
+) -> Result<Option<Lyrics>> {
+    let file = audio.map(|audio| audio.with_extension("lrc"));
     // Notes can have times in them as well, which stand for something else.
     let read = match track.kind {
         Kind::Episode => Lyrics::plain,
@@ -102,8 +104,8 @@ pub async fn load(http: &reqwest::Client, track: &SavedTrack) -> Result<Option<L
         return Ok(Some(read(&text)));
     }
     let text = match (track.kind, &track.youtube_id) {
-        (Kind::Episode, Some(video)) => Innertube::new(http.clone()).about(video).await?,
-        _ => fetch(http, track).await?,
+        (Kind::Episode, Some(video)) => yt.about(video).await?,
+        _ => fetch(http, track, length).await?,
     };
     let Some(text) = text else {
         return Ok(None);
@@ -138,8 +140,8 @@ impl Record {
     }
 }
 
-async fn fetch(http: &reqwest::Client, track: &SavedTrack) -> Result<Option<String>> {
-    let duration = track.duration.to_string();
+async fn fetch(http: &reqwest::Client, track: &SavedTrack, length: u32) -> Result<Option<String>> {
+    let duration = length.to_string();
     // Matches the names as a whole and the length to within two seconds.
     let mut query = vec![
         ("track_name", track.title.as_str()),
@@ -164,7 +166,7 @@ async fn fetch(http: &reqwest::Client, track: &SavedTrack) -> Result<Option<Stri
     let query = [("track_name", title.as_str()), ("artist_name", &artist)];
     let mut records: Vec<Record> = get(http, "search", &query).await?.unwrap_or_default();
     records.extend(exact);
-    Ok(pick(records, track))
+    Ok(pick(records, track, length))
 }
 
 async fn get<T: serde::de::DeserializeOwned>(
@@ -207,7 +209,7 @@ async fn send(request: RequestBuilder) -> Result<Response> {
 }
 
 /// Prefer lyrics that keep in step with the audio, then the closest title.
-fn pick(records: Vec<Record>, track: &SavedTrack) -> Option<String> {
+fn pick(records: Vec<Record>, track: &SavedTrack, length: u32) -> Option<String> {
     let title = normalize(&track.title);
     let artist = first(&track.artist);
     let bare = bare_title(&track.title, &track.artist);
@@ -218,7 +220,7 @@ fn pick(records: Vec<Record>, track: &SavedTrack) -> Option<String> {
                 && bare_title(&r.track_name, &r.artist_name) == bare
         })
         .filter_map(|r| {
-            let drift = (r.duration? - f64::from(track.duration)).abs();
+            let drift = (r.duration? - f64::from(length)).abs();
             let in_step = drift <= MAX_DRIFT;
             let rank = (
                 !(in_step && r.synced_lyrics.is_some()),
@@ -234,12 +236,13 @@ fn pick(records: Vec<Record>, track: &SavedTrack) -> Option<String> {
 /// The first of several artists. A duo is found by the name of either.
 fn first(artists: &str) -> String {
     let first = artists.split([',', '&', '/']).next().unwrap_or_default();
-    let first = normalize(first);
+    let mut first = normalize(first);
     let end = [" e ", " and ", " feat ", " ft ", " x "]
         .iter()
         .filter_map(|joint| first.find(joint))
         .min();
-    first[..end.unwrap_or(first.len())].to_owned()
+    first.truncate(end.unwrap_or(first.len()));
+    first
 }
 
 /// The title without versions, credits and the artist, as in
@@ -260,7 +263,7 @@ fn bare_title(title: &str, artist: &str) -> String {
             _ => depth == 0,
         })
         .collect();
-    let parts: Vec<_> = outside
+    let mut parts: Vec<_> = outside
         .to_lowercase()
         .replace('|', " - ")
         .replace(" part. ", " feat ")
@@ -268,16 +271,17 @@ fn bare_title(title: &str, artist: &str) -> String {
         .map(normalize)
         .filter(|part| !part.is_empty())
         .collect();
-    let title = match parts.as_slice() {
+    let mut title = match parts.as_slice() {
         [] => normalize(title),
-        [credit, title, ..] if credit.starts_with(&first(artist)) => title.clone(),
-        [title, ..] => title.clone(),
+        [credit, _, ..] if credit.starts_with(&first(artist)) => parts.swap_remove(1),
+        _ => parts.swap_remove(0),
     };
     let end = [" feat ", " ft "]
         .iter()
         .filter_map(|credit| title.find(credit))
         .min();
-    title[..end.unwrap_or(title.len())].to_owned()
+    title.truncate(end.unwrap_or(title.len()));
+    title
 }
 
 #[cfg(test)]
@@ -285,11 +289,10 @@ mod tests {
     use super::*;
     use crate::models::DzTrack;
 
-    fn track(artist: &str, title: &str, duration: u32) -> SavedTrack {
+    fn track(artist: &str, title: &str) -> SavedTrack {
         SavedTrack {
             title: title.into(),
             artist: artist.into(),
-            duration,
             ..DzTrack::default().into()
         }
     }
@@ -368,18 +371,19 @@ mod tests {
                 record("The Kid LAROI", "Stay", 141.0, false),
             ]
         };
-        let song = |duration| track("The Kid LAROI e Justin Bieber", "STAY", duration);
+        let song = track("The Kid LAROI e Justin Bieber", "STAY");
+        let found = |length| pick(records(), &song, length).unwrap();
         // The title decides between two versions that both fit.
-        assert_eq!(pick(records(), &song(141)).unwrap(), "[00:01.00] STAY 143");
+        assert_eq!(found(141), "[00:01.00] STAY 143");
         // Another cut of the song has the words, but not the times.
-        assert_eq!(pick(records(), &song(180)).unwrap(), "STAY 143");
-        assert_eq!(pick(records(), &track("Loi", "Stay", 141)), None);
+        assert_eq!(found(180), "STAY 143");
+        assert_eq!(pick(records(), &track("Loi", "Stay"), 141), None);
         let instrumental = Record {
             plain_lyrics: None,
             instrumental: true,
             ..record("Artist", "Song", 60.0, false)
         };
-        let found = pick(vec![instrumental], &track("Artist", "Song", 60)).unwrap();
+        let found = pick(vec![instrumental], &track("Artist", "Song"), 60).unwrap();
         assert_eq!(Lyrics::parse(&found), Lyrics::Instrumental);
     }
 
@@ -409,18 +413,15 @@ mod tests {
         let audio = dir.join("7.webm");
         std::fs::write(&audio, "audio").unwrap();
         std::fs::write(audio.with_extension("lrc"), "[00:01.00] Offline").unwrap();
-        let mut song = track("Artist", "Song", 60);
+        let mut song = track("Artist", "Song");
         song.local_path = Some(audio.to_string_lossy().into_owned());
-        // No request may leave: this proxy refuses every connection.
-        let http = crate::http::builder()
-            .unwrap()
-            .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
-            .build()
-            .unwrap();
-        let found = load(&http, &song).await;
+        // No request may leave.
+        let http = crate::http::nowhere().unwrap();
+        let yt = Innertube::new(http.clone());
+        let found = load(&http, &yt, &song, song.file(), 60).await;
         // Without the song, its lyrics are looked up like any other.
         std::fs::remove_file(&audio).unwrap();
-        let deleted = load(&http, &song).await;
+        let deleted = load(&http, &yt, &song, song.file(), 60).await;
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(deleted.is_err());
         assert_eq!(

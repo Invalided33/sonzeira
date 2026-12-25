@@ -341,7 +341,7 @@ impl Net {
                 .connect(iface.context(), (address, port), *next_port)
                 .map_err(|e| anyhow!("connect: {e}"))?;
             Stream {
-                net: self.clone(),
+                net: Arc::clone(self),
                 handle: sockets.add(socket),
             }
         };
@@ -733,7 +733,7 @@ impl Tunnel {
         let password = BASE64.encode(random_secret());
         let authorization: Arc<str> =
             format!("Basic {}", BASE64.encode(format!("esound:{password}"))).into();
-        let driver = tokio::spawn(link.drive(net.clone()));
+        let driver = tokio::spawn(link.drive(Arc::clone(&net)));
         let server = tokio::spawn(async move {
             // Dropping the set with this task also closes its connections.
             let mut relays = tokio::task::JoinSet::new();
@@ -741,7 +741,8 @@ impl Tunnel {
                 tokio::select! {
                     accepted = listener.accept() => match accepted {
                         Ok((local, _)) => {
-                            let (net, authorization) = (net.clone(), authorization.clone());
+                            let net = Arc::clone(&net);
+                            let authorization = Arc::clone(&authorization);
                             relays.spawn(async move {
                                 if let Err(e) = relay(local, net, &authorization).await {
                                     log::debug!("tunnel connection: {e:#}");
@@ -780,6 +781,19 @@ impl Drop for Tunnel {
     fn drop(&mut self) {
         for task in &self.tasks {
             task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Tunnel {
+    /// For a test that only needs to know who asks.
+    pub(crate) fn to_nowhere() -> Self {
+        let task = || tokio::spawn(async {}).abort_handle();
+        Self {
+            proxy: (Ipv4Addr::LOCALHOST, 0).into(),
+            password: String::new(),
+            tasks: [task(), task()],
         }
     }
 }
@@ -1004,7 +1018,7 @@ mod tests {
                 socket.listen(80).unwrap();
                 net.stack.lock().unwrap().sockets.add(socket)
             };
-            tokio::spawn(link.drive(net.clone()));
+            tokio::spawn(link.drive(Arc::clone(&net)));
             let mut stream = Stream { net, handle };
             let mut heard = [0; 5];
             poll_fn(|cx| {

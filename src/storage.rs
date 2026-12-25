@@ -2,15 +2,15 @@
 //!
 //! Favorites, user playlists and the download index live as a single JSON file
 //! in the platform config directory. Another one has the places in episodes,
-//! which change all the time. Downloaded audio files live in a sibling
-//! `downloads/` directory. Everything stays on
-//! the device.
+//! which change all the time, and a third one the episodes that were heard.
+//! Downloaded audio files live in a sibling `downloads/` directory. Everything
+//! stays on the device.
 
 use crate::models::{Card, Link, PageLink, Playlist, SavedTrack};
 use crate::tunnel::Profile;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -90,108 +90,154 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// An episode that the listener has not heard to its end.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Begun {
-    pub track: SavedTrack,
+    pub track: Arc<SavedTrack>,
     /// Where to go on, in seconds.
     pub position: u32,
+    /// The listener does not want to be reminded of it. Its place is still
+    /// there, in case they play it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
-/// Where the listener is in each episode, starting with the last one heard.
-/// The engine keeps them, because episodes also play while the UI sleeps.
+const PLACES_FILE: &str = "episodes.json";
+/// Apart from the places, which are written again every few seconds.
+const HEARD_FILE: &str = "heard.json";
+
+/// Where the listener is in each episode, starting with the last one heard,
+/// and the ids of those that they have heard to the end. The engine keeps
+/// them, because episodes also play while the UI sleeps.
 #[derive(Default)]
 pub(crate) struct Places {
     begun: Arc<Vec<Begun>>,
-    file: Option<(PathBuf, Saver)>,
+    heard: Arc<BTreeSet<u64>>,
+    folder: Option<(PathBuf, Saver)>,
 }
 
 impl Places {
-    pub fn all(&self) -> Arc<Vec<Begun>> {
-        self.begun.clone()
+    pub fn begun(&self) -> Arc<Vec<Begun>> {
+        Arc::clone(&self.begun)
     }
 
-    /// Where to go on, which is the beginning of an episode that is new.
-    pub fn of(&self, id: u64) -> Duration {
-        let begun = self.begun.iter().find(|begun| begun.track.id == id);
-        Duration::from_secs(begun.map_or(0, |begun| begun.position).into())
+    pub fn heard(&self) -> Arc<BTreeSet<u64>> {
+        Arc::clone(&self.heard)
     }
 
-    pub fn keep(&mut self, track: &SavedTrack, position: Duration) {
+    fn find(&self, id: u64) -> Option<usize> {
+        self.begun.iter().position(|begun| begun.track.id == id)
+    }
+
+    /// The listener plays an episode. Returns where to go on, which is the
+    /// beginning of one that is new.
+    pub fn open(&mut self, id: u64) -> Duration {
+        self.set_hidden(id, false);
+        let position = self.find(id).map_or(0, |i| self.begun[i].position);
+        Duration::from_secs(position.into())
+    }
+
+    pub fn keep(&mut self, track: &Arc<SavedTrack>, position: Duration) {
+        let known = self.find(track.id);
         let begun = Begun {
-            track: SavedTrack {
-                // The library knows better where the file is.
-                local_path: None,
-                ..track.clone()
-            },
+            track: Arc::clone(track),
             position: position.as_secs() as u32,
+            hidden: known.is_some_and(|i| self.begun[i].hidden),
         };
         if begun.position == 0 || self.begun.first() == Some(&begun) {
             return;
         }
         let list = Arc::make_mut(&mut self.begun);
-        list.retain(|other| other.track.id != track.id);
+        if let Some(i) = known {
+            list.remove(i);
+        }
         list.insert(0, begun);
-        self.save();
+        self.save(PLACES_FILE, &*self.begun);
     }
 
-    /// This one is over.
-    pub fn forget(&mut self, id: u64) {
-        if self.begun.iter().any(|begun| begun.track.id == id) {
-            Arc::make_mut(&mut self.begun).retain(|begun| begun.track.id != id);
-            self.save();
+    /// See [`Begun::hidden`].
+    pub fn set_hidden(&mut self, id: u64, hidden: bool) {
+        let found = self.find(id);
+        if let Some(i) = found.filter(|i| self.begun[*i].hidden != hidden) {
+            Arc::make_mut(&mut self.begun)[i].hidden = hidden;
+            self.save(PLACES_FILE, &*self.begun);
         }
     }
 
-    fn save(&self) {
-        let Some((path, saver)) = &self.file else {
+    /// The listener is through with an episode, or takes that back.
+    pub fn set_heard(&mut self, id: u64, heard: bool) {
+        if self.heard.contains(&id) != heard {
+            let list = Arc::make_mut(&mut self.heard);
+            if heard {
+                list.insert(id);
+            } else {
+                list.remove(&id);
+            }
+            self.save(HEARD_FILE, &*self.heard);
+        }
+        if let Some(i) = self.find(id).filter(|_| heard) {
+            Arc::make_mut(&mut self.begun).remove(i);
+            self.save(PLACES_FILE, &*self.begun);
+        }
+    }
+
+    fn save(&self, name: &str, contents: &impl Serialize) {
+        let Some((folder, saver)) = &self.folder else {
             return;
         };
-        match serde_json::to_vec(&*self.begun) {
-            Ok(json) => saver.save(path.clone(), json),
-            Err(e) => log::warn!("the places in episodes cannot be saved: {e}"),
+        match serde_json::to_vec(contents) {
+            Ok(json) => saver.save(folder.join(name), json),
+            Err(e) => log::warn!("{name} cannot be saved: {e}"),
         }
     }
 }
 
-/// The catalog and radio use different track IDs for the same recording.
-/// Only index files accepted by restore_downloads or fully written by the
-/// downloader. Lookup is performed on each track change, outside the UI.
+/// What is on this device, to find the audio of a track that starts to play. It
+/// shares the tracks with the library, and also has those that arrived while the
+/// UI sleeps.
+///
+/// Only files accepted by restore_downloads or fully written by the downloader
+/// are in here. They are looked through once for each song, outside the UI, so
+/// an index would cost more than it saves.
 #[derive(Default)]
-pub(crate) struct DownloadIndex {
-    by_video: HashMap<String, String>,
-    legacy: HashMap<(String, String), Vec<(u32, String)>>,
-}
+pub(crate) struct Downloads(Vec<Arc<SavedTrack>>);
 
-impl DownloadIndex {
-    pub(crate) fn insert(&mut self, track: &SavedTrack) {
-        let Some(path) = &track.local_path else {
-            return;
-        };
-        if let Some(video) = track.youtube_id.as_ref().filter(|v| !v.is_empty()) {
-            self.by_video.insert(video.clone(), path.clone());
-        } else if let Some(key) = legacy_key(track) {
-            self.legacy
-                .entry(key)
-                .or_default()
-                .push((track.duration, path.clone()));
-        }
+impl Downloads {
+    pub fn of(tracks: &[Arc<SavedTrack>]) -> Self {
+        Self(tracks.to_vec())
     }
 
-    pub(crate) fn for_radio(&self, track: &SavedTrack) -> Option<&str> {
+    pub fn insert(&mut self, track: Arc<SavedTrack>) {
+        self.0.retain(|saved| saved.id != track.id);
+        self.0.push(track);
+    }
+
+    /// The download of a track, which knows the file, or the track itself if
+    /// there is none. The lists do not know the file, so that a download changes
+    /// none of them.
+    pub fn find(&self, track: &Arc<SavedTrack>) -> Arc<SavedTrack> {
+        let mut saved = self.0.iter().find(|saved| saved.id == track.id);
+        if saved.is_none() && track.local_path.is_none() {
+            saved = self.for_radio(track);
+        }
+        Arc::clone(saved.unwrap_or(track))
+    }
+
+    /// The catalog and radio use different track IDs for the same recording.
+    fn for_radio(&self, track: &SavedTrack) -> Option<&Arc<SavedTrack>> {
         let video = track.youtube_id.as_deref().filter(|v| !v.is_empty())?;
-        if let Some(path) = self.by_video.get(video) {
-            return Some(path);
+        let mut downloads = self.0.iter();
+        let same = downloads.find(|saved| saved.youtube_id.as_deref() == Some(video));
+        if same.is_some() {
+            return same;
         }
         // A different known video ID is never a metadata match. Only older
         // downloads without an ID can qualify, within a few seconds of the
         // expected running time.
-        if self.legacy.is_empty() {
-            return None;
-        }
-        self.legacy
-            .get(&legacy_key(track)?)?
-            .iter()
-            .min_by_key(|(seconds, _)| seconds.abs_diff(track.duration))
-            .filter(|(seconds, _)| seconds.abs_diff(track.duration) <= 3)
-            .map(|(_, path)| path.as_str())
+        let key = legacy_key(track)?;
+        let apart = |saved: &SavedTrack| saved.duration.abs_diff(track.duration);
+        let legacy = self.0.iter().filter(|saved| {
+            let unknown = saved.youtube_id.as_deref().is_none_or(str::is_empty);
+            unknown && apart(saved) <= 3 && legacy_key(saved).as_ref() == Some(&key)
+        });
+        legacy.min_by_key(|saved| apart(saved))
     }
 }
 
@@ -232,18 +278,18 @@ fn legacy_key(track: &SavedTrack) -> Option<(String, String)> {
     Some((artist, title))
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Library {
     /// Favorited tracks, most-recent first.
     #[serde(default)]
-    pub favorites: Vec<SavedTrack>,
+    pub favorites: Vec<Arc<SavedTrack>>,
     /// User-created playlists.
     #[serde(default)]
     pub playlists: Vec<Playlist>,
     /// Downloads are independent of favorites and playlists. Sorted by
     /// track id so a visible row can look up its local file without I/O.
     #[serde(default)]
-    pub downloads: Vec<SavedTrack>,
+    pub downloads: Vec<Arc<SavedTrack>>,
     /// Artists, channels and podcasts, most-recent first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub followed: Vec<Card>,
@@ -253,6 +299,9 @@ pub struct Library {
     /// From 0 to 1, once the user has moved the slider of the desktop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f32>,
+    /// On a computer, without the frame of a window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_screen: bool,
     /// Next playlist id to hand out.
     #[serde(default)]
     next_playlist_id: u64,
@@ -266,12 +315,12 @@ impl Library {
     }
 
     /// Toggle a favorite. Returns the new state (`true` = now favorited).
-    pub fn toggle_favorite(&mut self, track: &SavedTrack) -> bool {
+    pub fn toggle_favorite(&mut self, track: &Arc<SavedTrack>) -> bool {
         if let Some(pos) = self.favorites.iter().position(|t| t.id == track.id) {
             self.favorites.remove(pos);
             false
         } else {
-            self.favorites.insert(0, track.clone());
+            self.favorites.insert(0, Arc::clone(track));
             true
         }
     }
@@ -315,11 +364,11 @@ impl Library {
     }
 
     /// Add a track to a playlist (ignores duplicates).
-    pub fn add_to_playlist(&mut self, playlist_id: u64, track: &SavedTrack) -> bool {
+    pub fn add_to_playlist(&mut self, playlist_id: u64, track: &Arc<SavedTrack>) -> bool {
         if let Some(p) = self.playlist_mut(playlist_id)
             && !p.tracks.iter().any(|t| t.id == track.id)
         {
-            p.tracks.push(track.clone());
+            p.tracks.push(Arc::clone(track));
             return true;
         }
         false
@@ -333,8 +382,8 @@ impl Library {
 
     // ---- downloads -------------------------------------------------------
 
-    pub fn mark_downloaded(&mut self, mut track: SavedTrack, path: &Path) {
-        track.local_path = Some(path.to_string_lossy().into_owned());
+    /// Keep a track that knows its file.
+    pub fn mark_downloaded(&mut self, track: Arc<SavedTrack>) {
         match self.downloads.binary_search_by_key(&track.id, |t| t.id) {
             Ok(index) => self.downloads[index] = track,
             Err(index) => self.downloads.insert(index, track),
@@ -347,7 +396,7 @@ impl Library {
     }
 
     /// Forget a download. The caller deletes the file.
-    pub fn remove_download(&mut self, id: u64) -> Option<SavedTrack> {
+    pub fn remove_download(&mut self, id: u64) -> Option<Arc<SavedTrack>> {
         let index = self.downloads.binary_search_by_key(&id, |t| t.id).ok()?;
         Some(self.downloads.remove(index))
     }
@@ -371,19 +420,17 @@ impl Library {
             .iter_mut()
             .chain(self.playlists.iter_mut().flat_map(|list| &mut list.tracks))
         {
-            let Some(path) = track.local_path.take() else {
+            let Some(path) = track.local_path.as_deref().map(Path::new) else {
                 continue;
             };
-            let Err(index) = self.downloads.binary_search_by_key(&track.id, |t| t.id) else {
-                continue;
-            };
-            let file = Path::new(&path);
-            if !file.is_file() || is_legacy_preview(file, dir, track) {
-                continue;
+            if let Err(index) = self.downloads.binary_search_by_key(&track.id, |t| t.id)
+                && path.is_file()
+                && !is_legacy_preview(path, dir, track)
+            {
+                self.downloads.insert(index, Arc::clone(track));
             }
-            let mut saved = track.clone();
-            saved.local_path = Some(path);
-            self.downloads.insert(index, saved);
+            // From now on, only the download knows the file.
+            Arc::make_mut(track).local_path = None;
         }
     }
 }
@@ -487,10 +534,11 @@ impl Store {
 
     /// Where the listener is in each episode.
     pub(crate) fn places(&self) -> Places {
-        let file = self.dir().join("episodes.json");
+        let folder = self.dir();
         Places {
-            begun: Arc::new(read(&file)),
-            file: Some((file, self.saver.clone())),
+            begun: Arc::new(read(&folder.join(PLACES_FILE))),
+            heard: Arc::new(read(&folder.join(HEARD_FILE))),
+            folder: Some((folder.to_owned(), self.saver.clone())),
         }
     }
 
@@ -525,72 +573,110 @@ mod tests {
     use super::*;
     use crate::models::{DzTrack, PageKind, Shape};
 
-    fn song(id: u64) -> SavedTrack {
-        DzTrack {
+    fn song(id: u64) -> Arc<SavedTrack> {
+        let song = DzTrack {
             id,
             duration: 192,
             ..Default::default()
-        }
-        .into()
+        };
+        Arc::new(song.into())
+    }
+
+    /// The same song, with its audio here.
+    fn at(path: &Path, id: u64) -> Arc<SavedTrack> {
+        let mut song = song(id);
+        Arc::make_mut(&mut song).local_path = path.to_str().map(str::to_owned);
+        song
     }
 
     fn studio_track() -> SavedTrack {
-        let mut track = song(42);
-        track.artist = "The Weeknd".into();
-        track.title = "Blinding Lights".into();
-        track.album = "After Hours".into();
-        track.local_path = Some("studio.webm".into());
-        track
+        SavedTrack {
+            artist: "The Weeknd".into(),
+            title: "Blinding Lights".into(),
+            album: "After Hours".into(),
+            local_path: Some("studio.webm".into()),
+            ..Arc::unwrap_or_clone(song(42))
+        }
+    }
+
+    /// Where the audio of a track from a radio is, as far as this knows.
+    fn found<'a>(downloads: &'a Downloads, radio: &SavedTrack) -> Option<&'a str> {
+        downloads.for_radio(radio)?.local_path.as_deref()
     }
 
     #[test]
     fn radio_prefers_exact_video_and_never_confuses_known_recordings() {
-        let mut index = DownloadIndex::default();
+        let mut downloads = Downloads::default();
+        let video = Some("fHI8X4OXluQ".to_owned());
         let mut saved = studio_track();
-        saved.youtube_id = Some("fHI8X4OXluQ".into());
-        index.insert(&saved);
-        let mut radio = saved.clone();
-        radio.id = u64::MAX;
-        radio.local_path = None;
-        radio.youtube_id = Some("J7p4bzqLvCw".into());
-        assert_eq!(index.for_radio(&radio), None);
+        saved.youtube_id.clone_from(&video);
+        downloads.insert(saved.into());
+        let mut radio = SavedTrack {
+            id: u64::MAX,
+            local_path: None,
+            youtube_id: Some("J7p4bzqLvCw".into()),
+            ..studio_track()
+        };
+        assert_eq!(found(&downloads, &radio), None);
 
         let mut old = studio_track();
+        old.id = 43;
         old.local_path = Some("legacy.m4a".into());
-        index.insert(&old);
-        assert_eq!(index.for_radio(&radio), Some("legacy.m4a"));
-        radio.youtube_id = saved.youtube_id;
-        assert_eq!(index.for_radio(&radio), Some("studio.webm"));
+        downloads.insert(old.into());
+        assert_eq!(found(&downloads, &radio), Some("legacy.m4a"));
+        radio.youtube_id = video;
+        assert_eq!(found(&downloads, &radio), Some("studio.webm"));
     }
 
     #[test]
     fn legacy_radio_matching_requires_artist_version_and_duration() {
-        let mut index = DownloadIndex::default();
-        let mut saved = studio_track();
-        let mut radio = saved.clone();
-        radio.youtube_id = Some("fHI8X4OXluQ".into());
-        radio.local_path = None;
-        radio.album.clear();
-        for album in ["Ao Vivo", "Live at Wembley", "Acoustic Covers"] {
-            saved.album = album.into();
-            index.insert(&saved);
+        let mut downloads = Downloads::default();
+        let mut radio = SavedTrack {
+            youtube_id: Some("fHI8X4OXluQ".into()),
+            local_path: None,
+            album: String::new(),
+            ..studio_track()
+        };
+        for (id, album) in (1..).zip(["Ao Vivo", "Live at Wembley", "Acoustic Covers"]) {
+            let album = album.into();
+            let other = SavedTrack {
+                id,
+                album,
+                ..studio_track()
+            };
+            downloads.insert(other.into());
         }
-        assert_eq!(index.for_radio(&radio), None);
-        index.insert(&studio_track());
+        assert_eq!(found(&downloads, &radio), None);
+        let saved = studio_track();
+        downloads.insert(studio_track().into());
         radio.title = "Blinding Lights (Official Audio)".into();
         radio.artist = "THE WEEKND".into();
         radio.duration += 3;
-        assert_eq!(index.for_radio(&radio), Some("studio.webm"));
+        assert_eq!(found(&downloads, &radio), Some("studio.webm"));
         radio.duration += 1;
-        assert_eq!(index.for_radio(&radio), None);
+        assert_eq!(found(&downloads, &radio), None);
         radio.duration = saved.duration;
         radio.artist = "Loi".into();
-        assert_eq!(index.for_radio(&radio), None);
+        assert_eq!(found(&downloads, &radio), None);
         radio.artist = saved.artist;
         radio.title = "Blinding Lights (Live)".into();
-        assert_eq!(index.for_radio(&radio), None);
+        assert_eq!(found(&downloads, &radio), None);
         radio.title = "Blinding Lights (Cover)".into();
-        assert_eq!(index.for_radio(&radio), None);
+        assert_eq!(found(&downloads, &radio), None);
+    }
+
+    #[test]
+    fn a_track_finds_its_download_and_nothing_is_copied() {
+        let saved = [1, 2].map(|id| at(Path::new("saved.webm"), id));
+        let mut downloads = Downloads::of(&saved[..1]);
+        downloads.insert(Arc::clone(&saved[1]));
+        for saved in &saved {
+            assert!(Arc::ptr_eq(&downloads.find(&song(saved.id)), saved));
+        }
+        // One that has a file of its own, and one that has none.
+        for other in [at(Path::new("own.webm"), 3), song(3)] {
+            assert!(Arc::ptr_eq(&downloads.find(&other), &other));
+        }
     }
 
     #[test]
@@ -598,7 +684,7 @@ mod tests {
         let mut lib = Library::default();
         let file = std::env::current_exe().unwrap();
         for id in [52, 3, 52] {
-            lib.mark_downloaded(song(id), &file);
+            lib.mark_downloaded(at(&file, id));
         }
         let mut restored: Library =
             serde_json::from_slice(&serde_json::to_vec(&lib).unwrap()).unwrap();
@@ -725,24 +811,84 @@ mod tests {
         let at = Duration::from_millis;
         // Opened by mistake, or so it seems.
         places.keep(&song(1), at(900));
-        assert!(places.all().is_empty() && places.of(1).is_zero());
+        assert!(places.begun().is_empty() && places.open(1).is_zero());
         places.keep(&song(1), at(61_900));
-        let mut downloaded = song(2);
-        downloaded.local_path = Some("2.webm".into());
-        places.keep(&downloaded, at(5_000));
-        places.keep(&song(3), at(7_000));
-        places.keep(&downloaded, at(8_000));
-        places.forget(3);
+        places.keep(&song(2), at(5_000));
+        places.keep(&song(2), at(8_000));
+        drop(store);
+        let mut places = Store::at(&folder.0).places();
+        let begun = places.begun();
+        let begun = begun.iter().map(|b| (&*b.track, b.position));
+        assert!(begun.eq([(&*song(2), 8), (&*song(1), 61)]));
+        assert_eq!(places.open(1), at(61_000));
+        assert_eq!(folder.files(), ["downloads", "episodes.json"]);
+    }
+
+    #[test]
+    fn an_episode_is_hidden_until_it_plays_again() {
+        let folder = Folder::new("hidden");
+        let at = Duration::from_secs;
+        let store = Store::at(&folder.0);
+        let mut places = store.places();
+        let shown = |places: &Places| {
+            let begun = places.begun();
+            let shown = begun.iter().filter(|begun| !begun.hidden);
+            shown.map(|begun| begun.track.id).collect::<Vec<_>>()
+        };
+        places.keep(&song(1), at(61));
+        places.keep(&song(2), at(8));
+        places.set_hidden(2, true);
+        // It may still be playing at that moment.
+        places.keep(&song(2), at(18));
+        assert_eq!(shown(&places), [1]);
+        drop(store);
+        let store = Store::at(&folder.0);
+        let mut places = store.places();
+        assert_eq!(shown(&places), [1]);
+        assert_eq!(places.open(2), at(18), "nothing is lost");
+        assert_eq!(shown(&places), [2, 1]);
+        // Nobody asked for one that is not there.
+        places.set_hidden(3, true);
+        assert_eq!(places.begun().len(), 2);
+    }
+
+    #[test]
+    fn an_episode_stays_heard_until_the_listener_takes_it_back() {
+        let folder = Folder::new("heard");
+        let store = Store::at(&folder.0);
+        let mut places = store.places();
+        let at = Duration::from_secs;
+        let heard = |places: &Places| places.heard().iter().copied().collect::<Vec<_>>();
+        places.keep(&song(7), at(80));
+        for id in [u64::MAX, 7, 3] {
+            places.set_heard(id, true);
+        }
+        assert!(places.begun().is_empty() && places.open(7).is_zero());
+        // Again, but not all of it.
+        places.keep(&song(7), at(20));
+        places.set_heard(3, false);
+        places.set_heard(4, false);
         drop(store);
         let places = Store::at(&folder.0).places();
-        let all: Vec<_> = places
-            .all()
-            .iter()
-            .map(|begun| (begun.track.clone(), begun.position))
-            .collect();
-        assert_eq!(all, [(song(2), 8), (song(1), 61)]);
-        assert_eq!(places.of(1), at(61_000));
-        assert_eq!(folder.files(), ["downloads", "episodes.json"]);
+        assert_eq!(heard(&places), [7, u64::MAX]);
+        assert_eq!(places.begun().len(), 1);
+        assert_eq!(folder.files(), ["downloads", "episodes.json", "heard.json"]);
+    }
+
+    #[test]
+    fn the_places_of_the_first_version_with_podcasts_are_known() {
+        let folder = Folder::new("places-0.4");
+        let track = serde_json::to_value(song(1)).unwrap();
+        let old = serde_json::json!([{ "track": track, "position": 61 }]);
+        std::fs::write(folder.0.join(PLACES_FILE), old.to_string()).unwrap();
+        let places = Store::at(&folder.0).places();
+        let begun = Begun {
+            track: song(1),
+            position: 61,
+            hidden: false,
+        };
+        assert_eq!(*places.begun(), [begun]);
+        assert!(places.heard().is_empty());
     }
 
     #[test]
@@ -786,7 +932,7 @@ mod tests {
         ] {
             std::fs::write(&path, "audio").unwrap();
             std::fs::write(path.with_extension("lrc"), "words").unwrap();
-            lib.mark_downloaded(song(id), &path);
+            lib.mark_downloaded(at(&path, id));
         }
         for id in [3, 5] {
             store.delete_download(&lib.remove_download(id).unwrap());
@@ -805,10 +951,8 @@ mod tests {
     #[test]
     fn legacy_library_imports_local_files_once_and_ignores_missing_files() {
         let file = std::env::current_exe().unwrap();
-        let mut downloaded = song(13);
-        downloaded.local_path = Some(file.to_string_lossy().into_owned());
-        let mut missing = song(14);
-        missing.local_path = Some(file.join("missing").to_string_lossy().into_owned());
+        let downloaded = at(&file, 13);
+        let missing = at(&file.join("missing"), 14);
         let mut lib: Library = serde_json::from_value(serde_json::json!({
             "favorites": [downloaded, missing],
             "playlists": [{"id": 1, "name": "mix", "tracks": [downloaded]}]
@@ -834,17 +978,16 @@ mod tests {
         let mut bytes = b"ID3\x04\0\0\0\0\0\0".to_vec();
         bytes.extend(frame.repeat(1149));
         std::fs::write(&path, bytes).unwrap();
-        let mut track = song(77);
-        track.local_path = Some(path.to_string_lossy().into_owned());
+        let mut track = at(&path, 77);
         let mut lib = Library::default();
         lib.toggle_favorite(&track);
         lib.restore_downloads(&dir);
         let still_saved = lib.local_path(77).is_some();
-        lib.mark_downloaded(track.clone(), &path);
+        lib.mark_downloaded(Arc::clone(&track));
         lib.restore_downloads(&dir);
         assert!(lib.local_path(77).is_none());
         assert!(path.exists(), "migration must not delete audio files");
-        track.duration = 30;
+        Arc::make_mut(&mut track).duration = 30;
         let short_song = is_legacy_preview(&path, &dir, &track);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
