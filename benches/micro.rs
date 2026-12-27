@@ -122,7 +122,7 @@ fn bench_cover(c: &mut Criterion) {
         egui::epaint::Hsva::new(hue, saturation, 0.8 + noise / 10.0, 1.0).into()
     });
     let picture = ColorImage::new([SIZE; 2], pixels.collect::<Vec<Color32>>());
-    let rgb = picture.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b()]);
+    let rgb = picture.pixels().iter().flat_map(|p| [p.r(), p.g(), p.b()]);
     let rgb = image::RgbImage::from_raw(SIZE as u32, SIZE as u32, rgb.collect()).unwrap();
     let mut file = Cursor::new(Vec::new());
     rgb.write_to(&mut file, image::ImageFormat::Jpeg).unwrap();
@@ -189,8 +189,8 @@ fn bench_reader_sequential(c: &mut Criterion) {
     g.finish();
 }
 
-/// Compare borrowed bytes (copy required) to retaining HTTP range
-/// allocations. Network I/O is excluded from both measurements.
+/// What it would cost to copy the ranges of a song instead of keeping the
+/// memory that they arrive in. Without the network.
 fn bench_buffer_growth(c: &mut Criterion) {
     const CHUNK: usize = 512 * 1024;
     const TOTAL: usize = 6 * CHUNK;
@@ -208,11 +208,12 @@ fn bench_buffer_growth(c: &mut Criterion) {
                 b.iter(|| {
                     let buf = GrowingBuffer::with_capacity(TOTAL);
                     for chunk in &chunks {
-                        if owned {
-                            buf.append_bytes(black_box(chunk.clone()));
+                        let chunk = black_box(chunk);
+                        buf.append(if owned {
+                            chunk.clone()
                         } else {
-                            buf.append(black_box(chunk));
-                        }
+                            bytes::Bytes::copy_from_slice(chunk)
+                        });
                     }
                     buf.seal();
                     black_box(buf);
@@ -238,7 +239,7 @@ fn bench_reader_concurrent(c: &mut Criterion) {
             let buf_w = Arc::clone(&buf);
             let writer = thread::spawn(move || {
                 for _ in 0..chunks {
-                    buf_w.append(&vec![0xABu8; chunk_sz]);
+                    buf_w.append(vec![0xABu8; chunk_sz]);
                     // Small gap to let the reader run in parallel; this
                     // mirrors how ranges arrive over the network.
                     thread::sleep(Duration::from_micros(50));

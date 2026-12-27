@@ -3,12 +3,11 @@
 //! Only what is in sight gets laid out, so the work is bounded by the screen
 //! and not by the length of a chart, library or playlist.
 
+use super::words::Part;
 use super::*;
 use egui::style::ScrollAnimation;
-use egui::{Align, Align2, Rangef, UiBuilder, vec2};
-use std::borrow::Cow;
+use egui::{Align, Rangef, UiBuilder, vec2};
 use std::ops::Range;
-use std::sync::LazyLock;
 
 /// Between two cards.
 const GAP: f32 = 14.0;
@@ -19,15 +18,16 @@ const CAPTION: f32 = 50.0;
 /// Where a finger that moved this far wants to go is clear. This is also when
 /// a tap turns into a drag.
 const DECIDED: f32 = 6.0;
-/// What the rows say about an episode that is over.
-static HEARD: LazyLock<String> = LazyLock::new(|| format!("{} Ouvido", icons::CHECK));
+
+/// For lists on a page that has no name.
+pub(super) static NAMELESS: Text = Text::new_static("");
 
 /// Where a list is.
 #[derive(Clone, Copy)]
 pub(super) struct Place<'a> {
     /// The name of the page. What plays is said to come from there, and the
     /// rows do not repeat it.
-    pub page: &'a str,
+    pub page: &'a Text,
     pub row: Row,
     /// On a phone.
     pub compact: bool,
@@ -89,25 +89,34 @@ fn card_width(ui: &egui::Ui, compact: bool) -> f32 {
 }
 
 /// What plays after a tap on one of the tracks of a shelf.
-fn play(shelf: &Shelf, track: &Arc<SavedTrack>, page: &str) -> Action {
+fn play(shelf: &Shelf, track: &Arc<SavedTrack>, page: &Text) -> Action {
     // These are a choice. The one that was tapped starts a radio of its own.
     if shelf.follow == Follow::Radio {
         return Action::Play {
-            tracks: vec![Arc::clone(track)],
+            tracks: Arc::new(vec![Arc::clone(track)]),
             index: 0,
             follow: Follow::Radio,
             source: match track.kind {
-                Kind::Episode if track.artist.is_empty() => shelf.title.clone(),
-                Kind::Episode => track.artist.clone(),
-                Kind::Music | Kind::Video => format!("Rádio de {}", track.title),
+                Kind::Episode if track.artist.is_empty() => Source::Place(shelf.title.clone()),
+                Kind::Episode => Source::Place(track.artist.clone()),
+                Kind::Music | Kind::Video => Source::Radio(track.title.clone()),
             },
         };
     }
+    let place = shelf.tracks().position(|other| Arc::ptr_eq(other, track));
+    let page = if page.is_empty() { &shelf.title } else { page };
+    play_shelf(shelf, place.unwrap_or(0), page)
+}
+
+/// Play what a shelf has, from this track on.
+pub(super) fn play_shelf(shelf: &Shelf, index: usize, source: &Text) -> Action {
+    let mut tracks = Vec::with_capacity(shelf.items.len());
+    tracks.extend(shelf.tracks().map(Arc::clone));
     Action::Play {
-        index: shelf.tracks().position(|t| t == track).unwrap_or(0),
-        tracks: shelf.tracks().map(Arc::clone).collect(),
+        tracks: Arc::new(tracks),
+        index,
         follow: shelf.follow.clone(),
-        source: if page.is_empty() { &*shelf.title } else { page }.to_owned(),
+        source: Source::Place(source.clone()),
     }
 }
 
@@ -165,7 +174,7 @@ impl EsoundApp {
         place: Place<'_>,
     ) -> Option<Action> {
         // A page that is only a list says its name already.
-        let title = if shelf.title == place.page {
+        let title = if shelf.title == *place.page {
             ""
         } else {
             &shelf.title
@@ -482,37 +491,37 @@ impl EsoundApp {
         };
         if let Some([back, forward]) = steps {
             for (icon, name, distance) in [
-                (icons::CARET_RIGHT, "Avançar", forward),
-                (icons::CARET_LEFT, "Voltar", back),
+                (icons::CARET_RIGHT, say().forward_in, forward),
+                (icons::CARET_LEFT, say().back_in, back),
             ] {
                 let place = UiBuilder::new().id_salt(icon).max_rect(button(38.0));
                 let mut ui = ui.new_child(place);
                 if distance.abs() <= 1.0 {
                     ui.disable();
                 }
-                let name = format_args!("{name} em {title}");
+                let name = Name([name, title]);
                 if Self::icon_button(&mut ui, icon, 38.0, theme::TEXT, name).clicked() {
                     tap.step = Some(distance);
                 }
             }
         }
         if more {
-            let text = plain("Ver tudo", theme::bold(13.5), theme::TEXT_DIM);
-            let text = ui.painter().layout_job(text);
+            let text = Words::new(say().see_all, theme::bold(13.5), theme::TEXT_DIM);
+            let text = text.lay_out(ui.ctx());
             let place = button(text.size().x + 24.0);
             let button = ui.interact(place, ui.scope_id().with("all"), Sense::click());
             Self::button_text(ui, &button, text, 10, Color32::TRANSPARENT);
             button.widget_info(|| {
-                let name = format!("Ver tudo em {title}");
+                let name = format!("{}{title}", say().see_all_in);
                 egui::WidgetInfo::labeled(egui::Role::Button, true, name)
             });
             tap.all = button.clicked();
         }
         let rect = rect.with_max_x(end - 4.0);
-        let title = plain(title, theme::bold(21.0), theme::TEXT);
-        let title = one_line(ui, title, rect.width());
-        let place = Align2::LEFT_CENTER.align_size_within_rect(title.size(), rect);
-        Self::label(ui, ui.clip_rect(), place, title);
+        let title = Words::new(title, theme::bold(21.0), theme::TEXT).within(rect.width(), 1);
+        let text = title.lay_out(ui.ctx());
+        let place = Align2::LEFT_CENTER.align_size_within_rect(text.size(), rect);
+        Self::label(ui, ui.clip_rect(), place, title, text);
         tap
     }
 
@@ -521,26 +530,25 @@ impl EsoundApp {
     pub(super) fn chips<T: Copy + PartialEq>(
         ui: &mut egui::Ui,
         salt: &str,
-        choices: impl IntoIterator<Item = (T, &'static str)>,
+        choices: impl Iterator<Item = (T, &'static str)> + Clone,
         chosen: &mut T,
     ) -> bool {
         let before = *chosen;
         let gap = ui.spacing().item_spacing.x;
         let mut room = ui.available_width() + gap;
-        let chips = choices.into_iter().map(|(choice, name)| {
-            let name = Self::chip_name(ui, name, choice == before);
-            room -= name.size().x + gap;
-            (choice, name)
-        });
-        let chips: Vec<_> = chips.collect();
-        let padding = room / (2 * chips.len()) as f32;
-        let padding = padding.floor().clamp(7.0, 12.0);
+        let mut count = 0.0;
+        for (choice, name) in choices.clone() {
+            room -= Self::chip_name(ui, name, choice == before).size().x + gap;
+            count += 1.0;
+        }
+        let padding = (room / (2.0 * count)).floor().clamp(7.0, 12.0);
         theme::sideways()
             .id_salt(salt)
             .auto_shrink(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for (choice, name) in chips {
+                    for (choice, name) in choices {
+                        let name = Self::chip_name(ui, name, choice == before);
                         if Self::chip(ui, name, padding, choice == before) {
                             *chosen = choice;
                         }
@@ -571,7 +579,12 @@ impl EsoundApp {
         match item {
             Item::Track(track, _) => self.track_row(ui, track, tall, place),
             Item::Card(card) => self
-                .card_row(ui, card, Self::row_height(place.compact, tall))
+                .card_row(
+                    ui,
+                    card,
+                    &card.subtitle,
+                    Self::row_height(place.compact, tall),
+                )
                 .then_some(RowTap::Play),
         }
     }
@@ -605,7 +618,7 @@ impl EsoundApp {
         let side = if tall { 58.0 } else { 46.0 };
         let center = rect.left_center() + vec2(side / 2.0, 0.0);
         let cover = Rect::from_center_size(center, Vec2::splat(side));
-        self.paint_cover(ui, track.cover.as_deref(), cover, 8, Fit::Whole);
+        self.paint_cover(ui, track.cover.as_ref(), cover, 8, Fit::Whole);
         self.paint_heard(ui, track, cover);
         // What is at the other end, and the room that this leaves for the text.
         let mut text = rect.with_min_x(cover.right() + 11.0);
@@ -615,16 +628,16 @@ impl EsoundApp {
             let button = ui.interact(place, row.id.with(icon), Sense::click());
             Self::button_icon(ui, button, icon, theme::TEXT_DIM, name).clicked()
         };
-        let menu = button(icons::DOTS_THREE, 42.0, "Mais opções");
+        let menu = button(icons::DOTS_THREE, 42.0, say().more_options);
         let remove = place.row.removal();
         let remove = remove.is_some_and(|name| button(icons::X, 38.0, name));
         if !place.compact && track.duration > 0 {
-            let length = track.duration_label();
-            let font = FontId::proportional(12.0);
-            let length = ui.painter().layout_no_wrap(length, font, theme::TEXT_FAINT);
+            let length = clock(track.duration);
+            let words = Words::new(&length, theme::regular(12.0), theme::TEXT_FAINT);
+            let length = words.lay_out(ui.ctx());
             let place = Align2::RIGHT_CENTER.align_size_within_rect(length.size(), text);
             text.max.x = place.left();
-            Self::label(ui, rect, place, length);
+            Self::label(ui, rect, place, words, length);
         }
         text.max.x -= 4.0;
 
@@ -633,9 +646,11 @@ impl EsoundApp {
         } else {
             self.title_color(track)
         };
-        let title = plain(&track.title, FontId::proportional(15.0), color);
+        let title = Words::new(&track.title, theme::regular(15.0), color);
         let lines = if tall { 2 } else { 1 };
-        let subtitle = self.track_subtitle(track, place);
+        let state = self.track_state(track);
+        let subtitle = self.track_subtitle(track, &state, place);
+        let subtitle = Words::of(&subtitle, theme::regular(12.5)).low();
         Self::metadata(ui, text, Align::Min, title, lines, subtitle);
         if remove {
             Some(RowTap::Remove)
@@ -649,7 +664,13 @@ impl EsoundApp {
     }
 
     /// An artist, an album or a podcast as a line of a list.
-    pub(super) fn card_row(&mut self, ui: &mut egui::Ui, card: &Card, height: f32) -> bool {
+    pub(super) fn card_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        card: &Card,
+        subtitle: &str,
+        height: f32,
+    ) -> bool {
         let (rect, row) =
             ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         row.widget_info(|| {
@@ -666,68 +687,78 @@ impl EsoundApp {
             Shape::Round => (24, Fit::Fill),
             Shape::Square | Shape::Wide => (8, Fit::Whole),
         };
-        self.paint_cover(ui, card.cover.as_deref(), picture, radius, fit);
-        let title = plain(&card.title, FontId::proportional(15.0), theme::TEXT);
-        let subtitle = plain(&card.subtitle, FontId::proportional(12.5), theme::TEXT_DIM);
+        self.paint_cover(ui, card.cover.as_ref(), picture, radius, fit);
+        let title = Words::new(&card.title, theme::regular(15.0), theme::TEXT);
+        let subtitle = Words::new(subtitle, theme::regular(12.5), theme::TEXT_DIM);
         let text = rect.with_min_x(picture.right() + 12.0);
         Self::metadata(ui, text, Align::Min, title, 1, subtitle);
         row.clicked()
     }
 
+    /// How much of an episode the listener has heard, in words.
+    fn track_state(&self, track: &SavedTrack) -> (Text, Color32) {
+        if let Some(begun) = self.begun(track.id) {
+            let left = begun.track.duration.checked_sub(begun.position);
+            (left.map(time_left).unwrap_or_default(), theme::ACCENT)
+        } else if self.heard.contains(track.id) {
+            (
+                format_smolstr!("{} {}", icons::CHECK, say().heard),
+                theme::HEARD,
+            )
+        } else {
+            Default::default()
+        }
+    }
+
     /// Who made it and what else there is to say, after a mark for a track that
     /// is on this device or on its way there.
-    fn track_subtitle(&self, track: &SavedTrack, place: Place<'_>) -> LayoutJob {
-        let mark = if self.lib.local_path(track.id).is_some() {
-            icons::DOWNLOADED
+    fn track_subtitle<'a>(
+        &self,
+        track: &'a SavedTrack,
+        state: &'a (Text, Color32),
+        place: Place<'_>,
+    ) -> [Part<'a>; 11] {
+        let mark = if place.row == Row::Saved {
+            [""; 2]
+        } else if self.lib.local_path(track.id).is_some() {
+            [icons::DOWNLOADED, " "]
         } else if self.downloading.contains(&track.id) {
-            icons::DOWNLOAD_SIMPLE
+            [icons::DOWNLOAD_SIMPLE, " "]
         } else {
-            ""
+            [""; 2]
         };
-        let state = if let Some(begun) = self.begun(track.id) {
-            let left = begun.track.duration.checked_sub(begun.position);
-            left.map(|left| (Cow::Owned(time_left(left)), theme::ACCENT))
-        } else {
-            let heard = self.heard.contains(&track.id);
-            heard.then(|| (Cow::Borrowed(HEARD.as_str()), theme::HEARD))
-        };
-        let is_page = |name: &str| name == place.page;
         // A single has the name of its song.
         let origin = match &*track.album {
             _ if place.row != Row::Found => "",
-            "" => "Vídeo",
+            "" => say().video,
             album if album == track.title => "",
             album => album,
         };
-        let artist = Some(&*track.artist).filter(|artist| !is_page(artist));
-        let dim = |text| (text, theme::TEXT_DIM);
+        let artist = if track.artist == *place.page {
+            ""
+        } else {
+            &track.artist
+        };
         let parts = [
-            state.as_ref().map(|(text, color)| (&**text, *color)),
-            track.explicit.then_some(dim("E")),
-            artist.map(dim),
-            Some(dim(&track.note)),
-            Some((origin, theme::TEXT_FAINT)),
+            (&*state.0, state.1),
+            (if track.explicit { "E" } else { "" }, theme::TEXT_DIM),
+            (artist, theme::TEXT_DIM),
+            (&track.note, theme::TEXT_DIM),
+            (origin, theme::TEXT_FAINT),
         ];
-        let said = || {
-            let parts = parts.iter().flatten().filter(|(part, _)| !part.is_empty());
-            let dot = |i| (if i > 0 { DOT } else { "" }, theme::TEXT_FAINT);
-            let parts = parts.enumerate().flat_map(move |(i, part)| [dot(i), *part]);
-            let mark = [mark, if mark.is_empty() { "" } else { " " }];
-            let mark = mark.map(|text| (text, theme::ACCENT));
-            let texts = mark.into_iter().chain(parts);
-            texts.filter(|(text, _)| !text.is_empty())
-        };
-        // Every row has one in every frame, so it asks for memory only once.
-        let mut job = LayoutJob {
-            text: String::with_capacity(said().map(|(text, _)| text.len()).sum()),
-            sections: Vec::with_capacity(said().count()),
-            ..Default::default()
-        };
-        for (text, color) in said() {
-            let format = TextFormat::simple(FontId::proportional(12.5), color);
-            job.append(text, 0.0, format);
+        // The mark, and then the others with a dot before each but the first.
+        let mut said = [("", theme::TEXT_FAINT); 11];
+        said[..2].copy_from_slice(&mark.map(|part| (part, theme::ACCENT)));
+        let mut end = 2;
+        for part in parts.into_iter().filter(|(text, _)| !text.is_empty()) {
+            if end > 2 {
+                said[end].0 = DOT;
+                end += 1;
+            }
+            said[end] = part;
+            end += 1;
         }
-        job
+        said
     }
 
     /// Where the listener is in an episode that is not over.
@@ -737,7 +768,7 @@ impl EsoundApp {
 
     /// What the listener has heard already looks different in every list.
     fn title_color(&self, track: &SavedTrack) -> Color32 {
-        if self.heard.contains(&track.id) {
+        if self.heard.contains(track.id) {
             theme::HEARD
         } else {
             theme::TEXT
@@ -754,7 +785,7 @@ impl EsoundApp {
                 let share = *position as f32 / track.duration as f32;
                 (share, theme::ACCENT)
             }
-            None if self.heard.contains(&track.id) => (1.0, theme::HEARD),
+            None if self.heard.contains(track.id) => (1.0, theme::HEARD),
             _ => return,
         };
         let line = picture.shrink2(vec2(5.0, 0.0));
@@ -790,27 +821,28 @@ impl EsoundApp {
             let align = if item.shape() == Shape::Round {
                 let circle = Rect::from_center_size(picture.center(), Vec2::splat(size.min_elem()));
                 let radius = (circle.width() / 2.0) as u8;
-                self.paint_cover(ui, cover.as_deref(), circle, radius, Fit::Fill);
+                self.paint_cover(ui, cover.as_ref(), circle, radius, Fit::Fill);
                 Align::Center
             } else {
-                self.paint_cover(ui, cover.as_deref(), picture, 12, Fit::Whole);
+                self.paint_cover(ui, cover.as_ref(), picture, 12, Fit::Whole);
                 Align::Min
             };
-            let subtitle = match item {
+            let caption = rect.with_min_y(picture.bottom() + 5.0);
+            let font = theme::regular(12.5);
+            let (state, said);
+            let (subtitle, color) = match item {
                 Item::Track(track, _) => {
                     self.paint_heard(ui, track, picture);
-                    self.track_subtitle(track, place)
+                    state = self.track_state(track);
+                    said = self.track_subtitle(track, &state, place);
+                    (Words::of(&said, font).low(), self.title_color(track))
                 }
                 Item::Card(card) => {
-                    plain(&card.subtitle, FontId::proportional(12.5), theme::TEXT_DIM)
+                    let subtitle = Words::new(&card.subtitle, font, theme::TEXT_DIM);
+                    (subtitle, theme::TEXT)
                 }
             };
-            let color = match item {
-                Item::Track(track, _) => self.title_color(track),
-                Item::Card(_) => theme::TEXT,
-            };
-            let caption = rect.with_min_y(picture.bottom() + 5.0);
-            let title = plain(title, FontId::proportional(15.0), color);
+            let title = Words::new(title, theme::regular(15.0), color);
             Self::metadata(ui, caption, align, title, 1, subtitle);
         }
         if response.secondary_clicked() {
@@ -822,50 +854,38 @@ impl EsoundApp {
 
     // --- songs of the library -----------------------------------------
 
-    /// One scrolling page: a header, and the songs below it.
+    /// One scrolling page with the songs, or with only `some` of them, given by
+    /// their places. The one that is tapped still continues with those that
+    /// follow it in `tracks`. A button above a
+    /// playlist plays all of it.
     pub(super) fn track_list(
         &mut self,
         ui: &mut egui::Ui,
-        tracks: &[Arc<SavedTrack>],
-        name: &str,
-        compact: bool,
-        header: impl FnOnce(&mut Self, &mut egui::Ui) -> Option<Action>,
-    ) -> Option<Action> {
-        self.track_rows(ui, tracks, None, name, compact, header)
-    }
-
-    /// The same with only `some` of the songs, given by their places. The one
-    /// that is tapped still continues with those that follow it in `tracks`.
-    pub(super) fn track_rows(
-        &mut self,
-        ui: &mut egui::Ui,
-        tracks: &[Arc<SavedTrack>],
+        tracks: &Tracks,
         some: Option<&[usize]>,
-        name: &str,
-        compact: bool,
-        header: impl FnOnce(&mut Self, &mut egui::Ui) -> Option<Action>,
+        place: Place<'_>,
+        source: &Source,
     ) -> Option<Action> {
-        let place = Place {
-            page: name,
-            row: Row::Plain,
-            compact,
+        // The queue gets the same list, and not another one.
+        let play = |index| Action::Play {
+            tracks: Arc::clone(tracks),
+            index,
+            follow: Follow::Nothing,
+            source: source.clone(),
         };
         let salt = (self.screen, self.library_tab, &self.filter.text);
         self.page(ui, egui::IdSalt::new(salt), |me, ui| {
-            let mut action = header(me, ui);
+            let mut action = None;
+            if matches!(source, Source::Place(_)) && Self::play_all_button(ui) {
+                action = Some(play(0));
+            }
+            let height = Self::row_height(place.compact, false);
             let count = some.map_or(tracks.len(), <[usize]>::len);
-            rows(ui, Self::row_height(compact, false), count, |ui, row| {
+            rows(ui, height, count, |ui, row| {
                 let i = some.map_or(row, |some| some[row]);
                 match me.track_row(ui, &tracks[i], false, place) {
                     Some(RowTap::Menu) => action = Some(Action::Menu(Arc::clone(&tracks[i]))),
-                    Some(RowTap::Play) => {
-                        action = Some(Action::Play {
-                            tracks: tracks.to_vec(),
-                            index: i,
-                            follow: Follow::Nothing,
-                            source: name.to_owned(),
-                        });
-                    }
+                    Some(RowTap::Play) => action = Some(play(i)),
                     Some(RowTap::Remove) | None => {}
                 }
             });

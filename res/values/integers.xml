@@ -1,0 +1,6 @@
+<resources>
+    <!-- All changes of the system, for configChanges in AndroidManifest.xml.
+         Each one is a bit. Android 12 already looks at the one for new colours,
+         but only platform 36 has a name for it. -->
+    <integer name="all_changes">0xFFFFFFFF</integer>
+</resources>

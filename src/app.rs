@@ -1,4 +1,4 @@
-//! eframe application: responsive mobile / desktop UI.
+//! What the listener sees: a responsive mobile / desktop UI.
 //!
 //! Two layouts share the same state and screens:
 //!
@@ -18,31 +18,40 @@
 //! font.
 
 mod filter;
+mod letters;
 mod now_playing;
 mod pages;
 mod shelves;
 #[cfg(test)]
 mod tests;
+mod words;
 
 use crate::cover::{Cover, Fit};
 use crate::engine::{Engine, Event, HomePart};
 use crate::icons;
+use crate::language::{self, Language, Phrase, say};
 use crate::models::*;
 use crate::player::Player;
-use crate::storage::{Begun, Library, Store};
+use crate::storage::{Begun, Heard, Library, Store};
 use crate::theme;
-use crate::updater::Update;
-use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Color32, CornerRadius, FontId, Frame, Rect, RichText, Sense, Stroke, Vec2};
+#[cfg(windows)]
+use crate::tray::{Calls, Order, Tray};
+use crate::updater::{Refused, Update};
+use egui::emath::GuiRounding;
+use egui::epaint::{Brush, RectShape};
+use egui::{Align2, Color32, CornerRadius, Frame, Rect, Sense, Stroke, Vec2};
 use filter::Filter;
+use letters::Letters;
 use now_playing::{LyricsState, NowPlaying};
 use pages::Opened;
-use shelves::{Awaited, Place};
-use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt::Display;
+use shelves::{Awaited, NAMELESS, Place};
+use smol_str::format_smolstr;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use words::Words;
 
 /// Windows from this width on use the desktop layout.
 const WIDE: f32 = 640.0;
@@ -60,6 +69,9 @@ const fn page_margin(compact: bool) -> i8 {
 /// Darkens the page behind a dialog.
 const BACKDROP: Color32 = Color32::from_black_alpha(150);
 
+/// Explains a button, in the size that egui has for it.
+const TOOLTIP: theme::Font = theme::regular(13.0);
+
 // --- state --------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Hash)]
@@ -72,10 +84,10 @@ enum Screen {
     Page(u64),
 }
 
-const TABS: [(Screen, &str, &str); 3] = [
-    (Screen::Home, icons::HOUSE, "Início"),
-    (Screen::Search, icons::MAGNIFYING_GLASS, "Buscar"),
-    (Screen::Library, icons::MUSIC_NOTES, "Biblioteca"),
+const TABS: [(Screen, &str, Phrase); 3] = [
+    (Screen::Home, icons::HOUSE, |say| say.home),
+    (Screen::Search, icons::MAGNIFYING_GLASS, |say| say.search),
+    (Screen::Library, icons::MUSIC_NOTES, |say| say.library),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,11 +110,11 @@ enum SearchTab {
 impl SearchTab {
     fn name(self) -> &'static str {
         match self {
-            Self::Tracks => "Músicas",
-            Self::Videos => "Vídeos",
-            Self::Artists => "Artistas",
-            Self::Albums => "Álbuns",
-            Self::Podcasts => "Podcasts",
+            Self::Tracks => say().songs,
+            Self::Videos => say().videos,
+            Self::Artists => say().artists,
+            Self::Albums => say().albums,
+            Self::Podcasts => say().podcasts,
         }
     }
 }
@@ -111,23 +123,40 @@ struct Artwork {
     texture: egui::TextureHandle,
     /// Its main colour, see [`crate::cover::tint`].
     tint: Color32,
-    /// Android's lock screen and notification want the picture as it arrived.
-    #[cfg(target_os = "android")]
+    /// The part of it that showed the last time, as egui wants to have it.
+    brush: Arc<Brush>,
     file: bytes::Bytes,
 }
 
+impl Artwork {
+    fn new(ctx: &egui::Context, cover: Cover) -> Self {
+        // `Context::load_texture` insists on a cover that is no larger than the
+        // picture with the letters.
+        let textures = ctx.tex_manager();
+        let image = cover.image.into();
+        let id = (textures.write()).alloc(String::new(), image, Default::default());
+        let texture = egui::TextureHandle::new(textures, id);
+        Self {
+            brush: whole(&texture),
+            texture,
+            tint: cover.tint,
+            file: cover.file,
+        }
+    }
+}
+
 enum CoverState {
+    /// On its way, or being unpacked.
     Loading,
     Ready(Artwork),
+    /// Out of sight, and only there as the file that arrived. Its pixels take
+    /// more than ten times as much.
+    Packed(bytes::Bytes),
     Failed,
 }
 
 /// By link, with the last frame that needed each.
-type Covers = HashMap<Arc<str>, (CoverState, u64)>;
-
-/// What artwork may take that is out of sight, which is some hundred covers of
-/// lists. Without a limit, it would grow with every page.
-const COVER_MEMORY: usize = 96 << 20;
+type Covers = HashMap<Text, (CoverState, u64)>;
 
 /// Where the user is in enabling the tunnel for refused networks.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,27 +171,49 @@ enum UpdateState {
     /// Up to date, as far as anybody knows.
     Idle,
     Checking,
-    Available(Arc<Update>),
+    /// So much of it is here already, in percent.
+    Available(Arc<Update>, u8),
     /// Kept for another try if the installer never answers.
-    Installing(Arc<Update>, f32),
+    Installing(Arc<Update>, u8),
+}
+
+/// Where the songs in the queue come from.
+#[derive(Clone)]
+enum Source {
+    /// Such as the name of an album.
+    Place(Text),
+    /// Other songs like this one.
+    Radio(Text),
+    /// A list of the app itself.
+    Own(Phrase),
+}
+
+impl Source {
+    /// What it is called, in two parts.
+    fn name(&self) -> [&str; 2] {
+        match self {
+            Self::Place(name) => [name, ""],
+            Self::Radio(song) => [say().radio_of, song],
+            Self::Own(name) => [name(say()), ""],
+        }
+    }
 }
 
 /// Action bubbled up from a widget so we can mutate `self` after the list
 /// borrow ends (keeps the borrow checker happy during iteration).
 enum Action {
     Play {
-        tracks: Vec<Arc<SavedTrack>>,
+        tracks: Tracks,
         /// The one to start with.
         index: usize,
         follow: Follow,
-        /// Where they come from, such as the name of an album.
-        source: String,
+        source: Source,
     },
     Menu(Arc<SavedTrack>),
     /// Take an episode off those to go on with.
     Hide(u64),
     /// The name is there until the page is.
-    Open(Link, String),
+    Open(Link, Text),
 }
 
 #[derive(Clone, Copy)]
@@ -176,6 +227,8 @@ enum RowTap {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
     Plain,
+    /// Is on this device like all the others, and does not say it.
+    Saved,
     /// Tells versions of a song apart.
     Found,
     /// Can leave the queue.
@@ -188,10 +241,26 @@ impl Row {
     /// What the button that takes something off the list says.
     fn removal(self) -> Option<&'static str> {
         match self {
-            Self::Plain | Self::Found => None,
-            Self::Queued => Some("Remover da fila"),
-            Self::Begun => Some("Tirar de Continuar ouvindo"),
+            Self::Plain | Self::Saved | Self::Found => None,
+            Self::Queued => Some(say().remove_from_queue),
+            Self::Begun => Some(say().remove_from_begun),
         }
+    }
+}
+
+/// What a button does, and to what if that is not clear.
+#[derive(Clone, Copy)]
+struct Name<'a>([&'a str; 2]);
+
+impl<'a> From<&'a str> for Name<'a> {
+    fn from(name: &'a str) -> Self {
+        Self([name, ""])
+    }
+}
+
+impl fmt::Display for Name<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|part| f.write_str(part))
     }
 }
 
@@ -217,6 +286,8 @@ struct Typed {
 struct Playback {
     track: Arc<SavedTrack>,
     position: Duration,
+    /// It may be ahead of what is heard by so much.
+    held: Duration,
     total: Duration,
     paused: bool,
     /// There is nothing to hear yet.
@@ -234,8 +305,8 @@ impl Playback {
     /// the same until then, and drawing it costs more than playing the song.
     fn draw_at(&self, ctx: &egui::Context, position: f32) {
         if !self.paused && !self.loading {
-            // The position moves in steps, and one may be missing.
-            let wait = (position - self.position.as_secs_f32()).max(0.05);
+            // It moves in steps, and may already have taken the next one.
+            let wait = position - self.position.as_secs_f32() + self.held.as_secs_f32();
             ctx.request_repaint_after_secs(wait);
         }
     }
@@ -265,14 +336,14 @@ pub struct EsoundApp {
     /// Episodes that are not over, and those of them that the start page
     /// shows.
     begun: Arc<Vec<Begun>>,
-    to_continue: Vec<Shelf>,
+    to_continue: Shelf,
     /// The ids of episodes that are over.
-    heard: Arc<BTreeSet<u64>>,
+    heard: Heard,
     search_query: String,
     /// Only the tabs that have something.
     results: Vec<(SearchTab, Vec<Shelf>)>,
     search_tab: SearchTab,
-    submitted_query: String,
+    submitted_query: Text,
     searching: bool,
     /// Those on the screen and on the way back from there, by the number that
     /// each one got when it was opened.
@@ -286,8 +357,20 @@ pub struct EsoundApp {
     /// The row that it moves sideways instead.
     row_drag: Option<egui::Id>,
 
-    icon: egui::TextureHandle,
+    icon: Arc<Brush>,
+    /// Goes away with its last handle.
+    #[cfg_attr(not(any(windows, target_os = "android")), expect(dead_code))]
+    icon_texture: egui::TextureHandle,
     covers: Covers,
+    /// Nobody looks, and there are only the files of the covers.
+    put_away: bool,
+    /// The graphics card has not given back yet what was put away.
+    unfinished: bool,
+    letters: Letters,
+    /// How many pixels the screen has.
+    pixels: f32,
+    /// What the covers of the fullest page so far took, as pixels.
+    fullest: usize,
     frame: u64,
     /// Where [`crate::cover::sharper`] puts its links together.
     sharper: String,
@@ -295,14 +378,16 @@ pub struct EsoundApp {
     // playback queue
     queue: crate::queue::QueueSnapshot,
     /// Where the queue comes from, such as the name of an album.
-    source: String,
-    playback_error: Option<&'static str>,
+    source: Source,
+    playback_error: Option<Phrase>,
     playing: bool,
     loading_audio: bool,
     /// Where to start the current track when it is loaded again.
     resume_at: Duration,
     now_playing: NowPlaying,
     tunnel_dialog: TunnelDialog,
+    /// The list of languages is open.
+    choosing_language: bool,
     /// When the tunnel dialog opened by itself. It does so only once, and has a
     /// button for later.
     tunnel_offered: Option<Instant>,
@@ -320,8 +405,17 @@ pub struct EsoundApp {
     /// The user asked, and not the app when it started.
     update_asked: bool,
 
-    notice: Option<(Cow<'static, str>, Instant)>,
+    /// What has just happened, and until when to say so. The time only counts
+    /// from when it is on the screen.
+    notice: Option<(Phrase, Option<Instant>)>,
     downloading: HashSet<u64>,
+
+    /// The icon next to the clock.
+    #[cfg(windows)]
+    tray: Option<Tray>,
+    /// Whether the window is closed, and only that icon is left.
+    hidden: bool,
+    minimized: bool,
 
     /// When we last pushed a full snapshot to the system media
     /// session, and the position in it. The system counts on from there,
@@ -343,17 +437,17 @@ pub struct EsoundApp {
 // --- init --------------------------------------------------------------
 
 impl EsoundApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        egui_extras::install_image_loaders(&cc.egui_ctx);
-        theme::apply(&cc.egui_ctx);
+    /// `icon` is the one from [`theme::icon`].
+    pub fn new(ctx: &egui::Context, icon: &egui::IconData) -> Self {
+        theme::apply(ctx);
 
-        let engine = Engine::new(cc.egui_ctx.clone()).expect("engine init");
+        let engine = Engine::new(ctx.clone()).expect("engine init");
         let store = Store::new().expect("store init");
 
         // The next song starts even while the UI sleeps in the background.
         let next = Arc::clone(engine.shared());
         let finished = move || next.track_ended();
-        let player = match Player::new(finished) {
+        let player = match Player::new(engine.threads().clone(), finished) {
             Ok(p) => {
                 // Hand a cheap pause/resume handle to the media
                 // session so the Android broadcast receiver can
@@ -374,7 +468,7 @@ impl EsoundApp {
         // request_repaint after a transport event. This keeps the
         // UI state (highlighted track, mini-player icon) in sync
         // when the user next brings the app to the foreground.
-        crate::media_session::attach_ctx(&cc.egui_ctx);
+        crate::media_session::attach_ctx(ctx);
 
         // Bind Next / Previous actions in the notification shade
         // to the engine so they advance the queue even when the
@@ -397,35 +491,38 @@ impl EsoundApp {
         // Samsung A35 (Android 15). No-op on desktop.
         crate::media_session::request_notification_permission();
 
+        let app = Self::with(ctx, engine, store, player, icon);
+        // By now, the app knows its language.
         for part in HomePart::ALL {
-            engine.load_home(part);
+            app.engine.load_home(part);
         }
-        engine.check_update();
-
-        let app = Self::with(&cc.egui_ctx, engine, store, player);
+        app.engine.check_update();
         if app.lib.full_screen {
             let command = egui::ViewportCommand::Fullscreen(true);
-            cc.egui_ctx.send_viewport_cmd(command);
+            ctx.send_viewport_cmd(command);
         }
         app
     }
 
-    fn with(ctx: &egui::Context, engine: Engine, store: Store, mut player: Option<Player>) -> Self {
+    fn with(
+        ctx: &egui::Context,
+        engine: Engine,
+        store: Store,
+        mut player: Option<Player>,
+        icon: &egui::IconData,
+    ) -> Self {
         let lib = store.load();
+        language::speak(lib.language);
+        crate::media_session::follow_language();
         if let (Some(player), Some(volume)) = (&mut player, lib.volume) {
             player.set_volume(volume);
         }
-        engine.set_downloads(&lib.downloads);
+        engine.set_downloads(Arc::clone(&lib.downloads));
         engine.set_places(store.places());
         if let Some(profile) = &lib.tunnel {
-            engine.restore_tunnel(profile.clone());
+            engine.restore_tunnel(Arc::clone(profile));
         }
-        let icon = theme::icon();
-        let size = [icon.width as usize, icon.height as usize];
-        let icon = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
-        // Much smaller on the screen than in the file.
-        let smooth =
-            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+        let (icon_texture, icon) = load_icon(ctx, icon);
         Self {
             engine,
             store,
@@ -438,30 +535,40 @@ impl EsoundApp {
                 .map(|part| (part, Err(Awaited::Loading)))
                 .into(),
             begun: Arc::default(),
-            to_continue: Vec::new(),
-            heard: Arc::default(),
+            to_continue: Shelf {
+                layout: Layout::Columns(1),
+                ..Shelf::of_tracks(say().go_on_listening, Vec::new(), Follow::Radio)
+            },
+            heard: Heard::default(),
             search_query: String::new(),
             results: Vec::new(),
             search_tab: SearchTab::Tracks,
-            submitted_query: String::new(),
+            submitted_query: Text::default(),
             searching: false,
             pages: HashMap::new(),
             last_page: 0,
             awaited: HashMap::new(),
             page_drag: None,
             row_drag: None,
-            icon: ctx.load_texture("icon", icon, smooth),
+            icon,
+            icon_texture,
             covers: HashMap::new(),
+            put_away: false,
+            unfinished: false,
+            letters: Letters::new(ctx),
+            pixels: 0.0,
+            fullest: 0,
             frame: 0,
             sharper: String::new(),
             queue: Default::default(),
-            source: String::new(),
+            source: Source::Place(Text::default()),
             playback_error: None,
             playing: false,
             loading_audio: false,
             resume_at: Duration::ZERO,
             now_playing: NowPlaying::default(),
             tunnel_dialog: TunnelDialog::Closed,
+            choosing_language: false,
             tunnel_offered: None,
             menu: None,
             keyboard: Keyboard::default(),
@@ -469,9 +576,13 @@ impl EsoundApp {
             new_playlist_name: String::new(),
             add_target: None,
             update: UpdateState::Checking,
-            update_asked: false,
+            update_asked: crate::media_session::goes_on_updating(),
             notice: None,
             downloading: HashSet::new(),
+            #[cfg(windows)]
+            tray: None,
+            hidden: false,
+            minimized: false,
             last_media_push: None,
             scrub_drag: None,
             #[cfg(test)]
@@ -526,10 +637,10 @@ impl EsoundApp {
         let snap = {
             let cover = track.cover.as_deref().and_then(|url| self.covers.get(url));
             let file = cover.and_then(|(state, _)| match state {
-                CoverState::Ready(artwork) => Some(artwork.file.clone()),
+                CoverState::Ready(Artwork { file, .. }) | CoverState::Packed(file) => Some(file),
                 CoverState::Loading | CoverState::Failed => None,
             });
-            let mut snap = snap.with_cover(file);
+            let mut snap = snap.with_cover(file.cloned());
             if let Some(total) = player.total {
                 snap.duration_ms = total.as_millis() as u64;
             }
@@ -560,22 +671,30 @@ impl EsoundApp {
                 }
                 crate::media_session::MediaEvent::Next
                 | crate::media_session::MediaEvent::Previous => {}
+                crate::media_session::MediaEvent::Show => self.show_player(),
             }
+        }
+    }
+
+    /// The way back leads to where the listener was.
+    fn show_player(&mut self) {
+        if !self.now_playing.is_open() && self.displayed_track().is_some() {
+            self.now_playing.open();
         }
     }
 
     // --- event loop ----------------------------------------------------
 
     fn handle_events(&mut self, ctx: &egui::Context) {
-        for ev in self.engine.poll() {
-            match ev {
+        while let Some(event) = self.engine.poll() {
+            match event {
                 Event::Home(part, shelf) => self.install_home(part, shelf),
                 Event::Search(query, result) if query == self.submitted_query => {
                     self.searching = false;
                     let Some(result) = result else {
                         // The words stay in the field for another try.
-                        self.submitted_query.clear();
-                        self.notify("Não foi possível buscar. Confira a conexão.");
+                        self.submitted_query = Text::default();
+                        self.notify(|say| say.search_failed);
                         continue;
                     };
                     self.show_results(result);
@@ -622,13 +741,13 @@ impl EsoundApp {
                     self.downloading.remove(&track.id);
                     self.lib.mark_downloaded(track);
                     self.store.save(&self.lib);
-                    self.notify("Download concluído.");
+                    self.notify(|say| say.downloaded);
                 }
                 Event::DownloadFailed(id, error) => {
                     self.downloading.remove(&id);
-                    let message = match error {
+                    let message: Phrase = match error {
                         Some(error) => self.explain(&error),
-                        None => "Falha ao baixar. Tente novamente.",
+                        None => |say| say.download_failed,
                     };
                     self.notify(message);
                 }
@@ -636,64 +755,66 @@ impl EsoundApp {
                     let asked = std::mem::take(&mut self.update_asked);
                     self.update = UpdateState::Idle;
                     match result {
-                        Ok(Some(update)) if asked => self.install_update(update.into()),
-                        Ok(Some(update)) => self.update = UpdateState::Available(update.into()),
+                        Ok(Some(update)) if asked => self.install_update(update.into(), 0),
+                        Ok(Some(update)) => {
+                            let update = Arc::new(update);
+                            // Nobody has asked for it, so it must not cost anything.
+                            if !crate::media_session::is_network_metered() {
+                                let dir = Arc::clone(self.store.dir());
+                                self.engine.fetch_update(Arc::clone(&update), dir);
+                            }
+                            self.update = UpdateState::Available(update, 0);
+                        }
                         Ok(None) => {
                             crate::updater::clean_up(self.store.dir());
                             if asked {
-                                let version = crate::updater::VERSION;
-                                self.notify(format!("Você já tem a versão mais nova ({version})."));
+                                self.notify(|say| say.up_to_date);
                             }
                         }
                         Err(_) if asked => {
-                            self.notify("Não foi possível verificar. Confira a conexão.");
+                            self.notify(|say| say.check_failed);
                         }
                         Err(_) => {}
                     }
                 }
-                Event::UpdateProgress(share) => {
-                    if let UpdateState::Installing(_, shown) = &mut self.update {
-                        *shown = share;
+                Event::UpdateProgress(percent) => {
+                    if let UpdateState::Available(_, shown) | UpdateState::Installing(_, shown) =
+                        &mut self.update
+                    {
+                        *shown = percent;
                     }
                 }
-                Event::UpdateStopped(result) => {
-                    if let UpdateState::Installing(update, _) = &self.update {
-                        self.update = UpdateState::Available(Arc::clone(update));
-                    }
-                    if result.is_err() {
-                        self.notify("Não foi possível atualizar. Tente novamente.");
-                    }
-                }
+                #[cfg(not(target_os = "android"))]
+                Event::UpdateEnded(Ok(true)) => self.quit(ctx),
+                Event::UpdateEnded(result) => self.keep_this_version(result.err()),
                 Event::TunnelReady(profile) => {
                     self.lib.tunnel = Some(profile);
                     self.store.save(&self.lib);
                     self.tunnel_dialog = TunnelDialog::Closed;
-                    self.notify("Túnel ativado.");
+                    self.notify(|say| say.tunnel_started);
                     if self.playback_error.is_some() {
                         self.start_current(self.resume_at);
                     }
                 }
                 Event::TunnelFailed => {
                     self.tunnel_dialog = TunnelDialog::Open;
-                    self.notify("Não foi possível ativar o túnel. Confira a conexão.");
+                    self.notify(|say| say.tunnel_failed);
                 }
             }
         }
     }
 
     fn install_cover(&mut self, ctx: &egui::Context, url: &str, cover: Option<Cover>) {
-        let Some((state, _)) = self.covers.get_mut(url) else {
+        let Some((state, frame)) = self.covers.get_mut(url) else {
             return;
         };
-        *state = cover.map_or(CoverState::Failed, |cover| {
-            CoverState::Ready(Artwork {
-                texture: ctx.load_texture(url, cover.image, egui::TextureOptions::default()),
-                tint: cover.tint,
-                #[cfg(target_os = "android")]
-                file: cover.bytes,
-            })
-        });
-        self.forget_covers();
+        *state = match cover {
+            None => CoverState::Failed,
+            // It was gone from the screen before it arrived.
+            Some(cover) if self.put_away || *frame < self.frame => CoverState::Packed(cover.file),
+            Some(cover) => CoverState::Ready(Artwork::new(ctx, cover)),
+        };
+        self.pack_covers();
         let track = self.player.as_ref().and_then(|p| p.current.as_ref());
         if track.is_some_and(|track| track.cover.as_deref() == Some(url)) {
             // The lock screen shows it as well.
@@ -701,41 +822,98 @@ impl EsoundApp {
         }
     }
 
-    /// Make room, starting with the covers that were out of sight the longest.
-    /// They arrive again when needed. Those of the last frame stay, even if a
-    /// very large screen has more of them than that.
-    fn forget_covers(&mut self) {
-        let size = |state: &CoverState| match state {
-            CoverState::Ready(artwork) => artwork.texture.byte_size(),
-            CoverState::Loading | CoverState::Failed => 0,
-        };
-        let mut total: usize = self.covers.values().map(|(state, _)| size(state)).sum();
-        while total > COVER_MEMORY {
-            let hidden = self
-                .covers
-                .iter()
-                .filter(|(_, (_, frame))| *frame < self.frame);
-            let hidden = hidden.filter(|(_, (state, _))| size(state) > 0);
-            let oldest = hidden.min_by_key(|(_, (_, frame))| *frame);
-            let Some((url, (state, _))) = oldest.map(|(url, cover)| (Arc::clone(url), cover))
-            else {
-                return;
-            };
-            total -= size(state);
+    /// Covers out of sight keep their pixels as long as these take no more than
+    /// those of the fullest page, which is enough for one step back. Of the
+    /// others, there is only the file, and all of these take no more than a
+    /// picture of the screen. What was out of sight the longest goes first, and
+    /// is unpacked or arrives again when it is needed.
+    fn pack_covers(&mut self) {
+        let (mut in_sight, mut hidden, mut packed) = (0, 0, 0);
+        for (state, frame) in self.covers.values() {
+            match state {
+                CoverState::Ready(artwork) if *frame < self.frame => {
+                    hidden += artwork.texture.byte_size();
+                }
+                CoverState::Ready(artwork) => in_sight += artwork.texture.byte_size(),
+                CoverState::Packed(file) => packed += file.len(),
+                CoverState::Loading | CoverState::Failed => {}
+            }
+        }
+        self.fullest = self.fullest.max(in_sight);
+        while hidden > self.fullest
+            && let Some((_, state)) = oldest(&mut self.covers, |state| {
+                matches!(state, CoverState::Ready(_))
+            })
+            && let CoverState::Ready(artwork) = state
+        {
+            hidden -= artwork.texture.byte_size();
+            packed += artwork.file.len();
+            *state = CoverState::Packed(std::mem::take(&mut artwork.file));
+        }
+        while packed > self.pixels as usize * size_of::<Color32>()
+            && let Some((url, CoverState::Packed(file))) = oldest(&mut self.covers, |state| {
+                matches!(state, CoverState::Packed(_))
+            })
+        {
+            packed -= file.len();
+            let url = url.clone();
             self.covers.remove(&url);
+        }
+    }
+
+    /// Nobody looks any more. Only the files of the covers stay, and the next
+    /// frame starts with the least room for letters again.
+    pub(crate) fn put_away(&mut self, ctx: &egui::Context) {
+        self.letters.shrink();
+        if std::mem::replace(&mut self.put_away, true) {
+            return;
+        }
+        for (state, _) in self.covers.values_mut() {
+            if let CoverState::Ready(artwork) = state {
+                *state = CoverState::Packed(std::mem::take(&mut artwork.file));
+            }
+        }
+        self.pack_covers();
+        // A window goes on with `logic`, while a phone has none any more.
+        if self.hidden || self.minimized {
+            self.unfinished = true;
+            ctx.request_repaint();
+        }
+    }
+
+    /// Somebody looks again, and the last page is there at once, with its
+    /// covers.
+    fn take_out(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.put_away) {
+            return;
+        }
+        self.speak();
+        let last = self.covers.values_mut();
+        let last = last.filter(|(_, frame)| *frame == self.frame);
+        let packed = last.filter_map(|(state, _)| match state {
+            CoverState::Packed(file) => {
+                let file = std::mem::take(file);
+                Some((state, file))
+            }
+            _ => None,
+        });
+        let (states, files): (Vec<_>, Vec<_>) = packed.unzip();
+        for (state, cover) in states.into_iter().zip(self.engine.unpack_covers(files)) {
+            let artwork = cover.map(|cover| Artwork::new(ctx, cover));
+            *state = artwork.map_or(CoverState::Failed, CoverState::Ready);
         }
     }
 
     /// What YouTube has against this network, if that is what went wrong.
     /// Offers the tunnel where that is the cure.
-    fn refusal(&mut self, error: &anyhow::Error) -> Option<&'static str> {
+    fn refusal(&mut self, error: &anyhow::Error) -> Option<Phrase> {
         use crate::youtube::AudioUnavailable::{RateLimited, TunnelDown, VerificationRequired};
         let tunnelled = self.lib.tunnel.is_some();
-        let refusal = match error.downcast_ref()? {
-            VerificationRequired if tunnelled => "YouTube recusou esta rede e o túnel",
-            VerificationRequired => "YouTube bloqueou esta rede",
-            RateLimited(_) => "Limite do YouTube atingido",
-            TunnelDown => "O túnel não conectou nesta rede",
+        let refusal: Phrase = match error.downcast_ref()? {
+            VerificationRequired if tunnelled => |say| say.network_and_tunnel_refused,
+            VerificationRequired => |say| say.network_refused,
+            RateLimited(_) => |say| say.too_many_requests,
+            TunnelDown => |say| say.tunnel_down,
             _ => return None,
         };
         if !tunnelled && self.tunnel_dialog == TunnelDialog::Closed && self.tunnel_offered.is_none()
@@ -747,30 +925,24 @@ impl EsoundApp {
     }
 
     /// Why a song has no audio.
-    fn explain(&mut self, error: &anyhow::Error) -> &'static str {
+    fn explain(&mut self, error: &anyhow::Error) -> Phrase {
         use crate::youtube::AudioUnavailable::{LoginRequired, NoAudio};
         let refusal = self.refusal(error);
         refusal.unwrap_or_else(|| match error.downcast_ref() {
-            Some(LoginRequired) => "YouTube exige login",
-            Some(NoAudio) => "Sem áudio compatível",
-            None if is_offline(error) => "Sem conexão com a internet",
-            _ => "Faixa indisponível",
+            Some(LoginRequired) => |say| say.login_required,
+            Some(NoAudio) => |say| say.no_audio,
+            None if is_offline(error) => |say| say.offline,
+            _ => |say| say.unavailable,
         })
     }
 
-    fn notify(&mut self, text: impl Into<Cow<'static, str>>) {
-        self.notice = Some((text.into(), Instant::now() + Duration::from_secs(4)));
+    fn notify(&mut self, text: Phrase) {
+        self.notice = Some((text, None));
     }
 
     // --- playback ------------------------------------------------------
 
-    fn play_queue(
-        &mut self,
-        tracks: Vec<Arc<SavedTrack>>,
-        index: usize,
-        follow: Follow,
-        source: String,
-    ) {
+    fn play_queue(&mut self, tracks: Tracks, index: usize, follow: Follow, source: Source) {
         if tracks.is_empty() {
             return;
         }
@@ -789,7 +961,7 @@ impl EsoundApp {
                 self.playback_error = None;
                 self.engine.play(Arc::clone(track), position);
             } else {
-                self.notify("Saída de áudio indisponível.");
+                self.notify(|say| say.no_output);
             }
         }
     }
@@ -801,7 +973,7 @@ impl EsoundApp {
             return true;
         }
         if !self.engine.queue().fetching && self.queue.follow != Follow::Nothing {
-            self.notify("Nenhuma outra recomendação disponível.");
+            self.notify(|say| say.nothing_like_it);
         }
         false
     }
@@ -869,6 +1041,7 @@ impl EsoundApp {
         });
         Some(Playback {
             position: player.map_or(Duration::ZERO, |p| p.position()),
+            held: player.map_or(Duration::ZERO, |p| p.held()),
             total: player
                 .and_then(|p| p.total)
                 .unwrap_or(Duration::from_secs(track.duration.into()))
@@ -900,7 +1073,7 @@ impl EsoundApp {
             Some(Action::Menu(track)) => self.menu = Some(track),
             Some(Action::Hide(id)) => {
                 self.engine.hide_begun(id);
-                self.notify("Tirado da lista. O ponto fica guardado.");
+                self.notify(|say| say.begun_removed);
             }
             Some(Action::Open(link, name)) => self.open(link, name),
         }
@@ -910,16 +1083,16 @@ impl EsoundApp {
         let added = self.lib.toggle_favorite(track);
         self.store.save(&self.lib);
         self.notify(if added {
-            "Adicionada às favoritas."
+            |say| say.favorite_added
         } else {
-            "Removida das favoritas."
+            |say| say.favorite_removed
         });
     }
 
     fn download(&mut self, track: Arc<SavedTrack>) {
         if self.downloading.insert(track.id) {
             let dest = self.store.download_path(track.id);
-            self.notify("Baixando…");
+            self.notify(|say| say.downloading);
             self.engine.download(track, dest);
         }
     }
@@ -927,15 +1100,23 @@ impl EsoundApp {
     fn remove_download(&mut self, id: u64) {
         if let Some(track) = self.lib.remove_download(id) {
             self.store.save(&self.lib);
-            self.engine.set_downloads(&self.lib.downloads);
+            self.engine.set_downloads(Arc::clone(&self.lib.downloads));
             self.store.delete_download(&track);
-            self.notify("Download removido.");
+            self.notify(|say| say.download_removed);
         }
     }
 
     fn play_next(&mut self, track: Arc<SavedTrack>) {
-        self.engine.play_next(track);
-        self.notify("Vai tocar a seguir.");
+        self.change_queue(|engine| engine.play_next(track));
+        self.notify(|say| say.plays_next);
+    }
+
+    /// Without the one that is on the screen, the engine is alone with its
+    /// queue and does not have to copy it for a change.
+    fn change_queue(&mut self, change: impl FnOnce(&Engine)) {
+        self.queue = Default::default();
+        change(&self.engine);
+        self.queue = self.engine.queue();
     }
 
     fn navigate(&mut self, screen: Screen) {
@@ -971,7 +1152,8 @@ impl EsoundApp {
             self.tunnel_dialog = TunnelDialog::Closed;
             return true;
         }
-        if self.add_target.take().is_some()
+        if std::mem::take(&mut self.choosing_language)
+            || self.add_target.take().is_some()
             || self.menu.take().is_some()
             || self.now_playing.dismiss(wide)
         {
@@ -985,34 +1167,31 @@ impl EsoundApp {
 
     // --- reusable widgets ---------------------------------------------
 
-    fn load_cover(&mut self, url: Option<&str>) -> Option<(&egui::TextureHandle, Color32)> {
-        load_cover(&mut self.covers, &self.engine, self.frame, url?)
+    fn load_cover(&mut self, url: Option<&Text>) -> Option<&mut Artwork> {
+        let url = url?;
+        let own = || url.clone();
+        load_cover(&mut self.covers, &self.engine, self.frame, url, own)
     }
 
-    /// Artwork for a place of this many pixels on the screen, with its main
-    /// colour. A smaller one that is here already stands in until it arrives, or
-    /// if there is none.
-    fn sharp_cover(
-        &mut self,
-        url: Option<&str>,
-        place: Vec2,
-        fit: Fit,
-    ) -> Option<(&egui::TextureHandle, Color32)> {
-        let mut url = url?;
+    /// Artwork for a place of this many pixels on the screen. A smaller one that
+    /// is here already stands in until it arrives, or if there is none.
+    fn sharp_cover(&mut self, url: Option<&Text>, place: Vec2, fit: Fit) -> Option<&mut Artwork> {
+        let link = url?;
         let (covers, engine) = (&mut self.covers, &self.engine);
-        if let Some(sharper) = crate::cover::sharper(url, place, fit, &mut self.sharper) {
-            let ready = load_cover(covers, engine, self.frame, sharper).is_some();
+        if let Some(sharper) = crate::cover::sharper(link, place, fit, &mut self.sharper) {
+            let own = || Text::from(sharper);
+            let ready = load_cover(covers, engine, self.frame, sharper, own).is_some();
             let failed = matches!(covers.get(sharper), Some((CoverState::Failed, _)));
-            if ready || !(failed || covers.contains_key(url)) {
-                url = sharper;
+            if ready || !(failed || covers.contains_key(&**link)) {
+                return load_cover(covers, engine, self.frame, sharper, own);
             }
         }
-        load_cover(covers, engine, self.frame, url)
+        self.load_cover(url)
     }
 
     /// Request and draw only covers which intersect the viewport. Rows and
     /// cards own the click target, so artwork never intercepts a tap.
-    fn paint_cover(&mut self, ui: &egui::Ui, url: Option<&str>, rect: Rect, radius: u8, fit: Fit) {
+    fn paint_cover(&mut self, ui: &egui::Ui, url: Option<&Text>, rect: Rect, radius: u8, fit: Fit) {
         if ui.is_rect_visible(rect) {
             let pixels = rect.size() * ui.pixels_per_point();
             paint_picture(ui, self.sharp_cover(url, pixels, fit), rect, radius, fit);
@@ -1021,40 +1200,36 @@ impl EsoundApp {
 
     /// Keep the glyph centered in its entire touch target, independent of
     /// the surrounding layout's button padding and text baseline.
-    fn icon_button(
+    fn icon_button<'a>(
         ui: &mut egui::Ui,
         icon: &str,
         size: f32,
         color: Color32,
-        name: impl Display,
+        name: impl Into<Name<'a>>,
     ) -> egui::Response {
         let (_, button) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
         Self::button_icon(ui, button, icon, color, name)
     }
 
     /// What a button that has its place already looks like.
-    fn button_icon(
+    fn button_icon<'a>(
         ui: &egui::Ui,
         button: egui::Response,
         icon: &str,
         color: Color32,
-        name: impl Display,
+        name: impl Into<Name<'a>>,
     ) -> egui::Response {
-        button
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &name));
+        let name = name.into();
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
         let (center, size) = (button.rect.center(), button.rect.height());
         if button.is_pointer_button_down_on() || button.hovered() {
             ui.painter()
                 .circle_filled(center, size * 0.45, Color32::from_white_alpha(20));
         }
-        ui.painter().text(
-            center,
-            egui::Align2::CENTER_CENTER,
-            icon,
-            FontId::proportional(size * 0.52),
-            color,
-        );
-        with_tooltip(button, || name.to_string())
+        let icon = Words::new(icon, theme::regular(size * 0.52), color);
+        icon.paint(ui, center, Align2::CENTER_CENTER);
+        let name = name.0.map(|part| (part, theme::TEXT));
+        Words::of(&name, TOOLTIP).explain(button)
     }
 
     /// A button of this size with a text in the middle.
@@ -1087,17 +1262,16 @@ impl EsoundApp {
             let inside = egui::StrokeKind::Inside;
             ui.painter()
                 .rect(button.rect, radius, fill, outline, inside);
-            let place = egui::Align2::CENTER_CENTER;
+            let place = Align2::CENTER_CENTER;
             let place = place.align_size_within_rect(text.size(), button.rect);
-            ui.painter().galley(place.min, text, theme::TEXT);
+            words::draw(ui.painter(), place.min, text);
         }
     }
 
     /// The name on a chip. The chips have to know how wide all of them are.
     fn chip_name(ui: &egui::Ui, name: &str, chosen: bool) -> Arc<egui::Galley> {
         let color = if chosen { theme::BG } else { theme::TEXT };
-        let name = plain(name, FontId::proportional(14.0), color);
-        ui.painter().layout_job(name)
+        Words::new(name, theme::regular(14.0), color).lay_out(ui.ctx())
     }
 
     /// One of a few choices next to each other, see [`Self::chips`].
@@ -1112,7 +1286,7 @@ impl EsoundApp {
     }
 
     fn retry_button(ui: &mut egui::Ui) -> bool {
-        let name = Self::chip_name(ui, "Tentar novamente", false);
+        let name = Self::chip_name(ui, say().try_again, false);
         Self::chip(ui, name, 12.0, false)
     }
 
@@ -1127,22 +1301,17 @@ impl EsoundApp {
         ui: &mut egui::Ui,
         rect: Rect,
         align: egui::Align,
-        title: LayoutJob,
+        title: Words<'_>,
         lines: usize,
-        subtitle: LayoutJob,
+        subtitle: Words<'_>,
     ) {
         const GAP: f32 = 2.0;
-        let layout = |mut job: LayoutJob, lines| {
-            job.wrap = TextWrapping {
-                max_width: rect.width(),
-                max_rows: lines,
-                break_anywhere: lines == 1,
-                ..Default::default()
-            };
-            ui.painter().layout_job(job)
-        };
-        let texts = [layout(title, lines), layout(subtitle, 1)];
-        let height = texts[0].size().y + GAP + texts[1].size().y;
+        let texts = [
+            title.within(rect.width(), lines),
+            subtitle.within(rect.width(), 1),
+        ];
+        let texts = texts.map(|words| (words, words.lay_out(ui.ctx())));
+        let height = texts[0].1.size().y + GAP + texts[1].1.size().y;
         let free = rect.with_min_y((rect.center().y - height / 2.0).max(rect.top()));
         Self::texts(ui, rect, free, align, GAP, texts);
     }
@@ -1154,35 +1323,36 @@ impl EsoundApp {
         mut free: Rect,
         align: egui::Align,
         gap: f32,
-        texts: [Arc<egui::Galley>; 2],
+        texts: [(Words<'_>, Arc<egui::Galley>); 2],
     ) {
-        for text in texts {
-            let align = egui::Align2([align, egui::Align::Min]);
+        for (words, text) in texts {
+            let align = Align2([align, egui::Align::Min]);
             let place = align.align_size_within_rect(text.size(), free);
             free.min.y = place.bottom() + gap;
-            Self::label(ui, clip, place, text);
+            Self::label(ui, clip, place, words, text);
         }
     }
 
     /// Text in a place that is known already, as far as it is inside `clip`. As
     /// with the labels of egui, a screen reader finds it, and the pointer
     /// brings up what was cut off.
-    fn label(ui: &mut egui::Ui, clip: Rect, place: Rect, text: Arc<egui::Galley>) {
+    fn label(
+        ui: &mut egui::Ui,
+        clip: Rect,
+        place: Rect,
+        words: Words<'_>,
+        text: Arc<egui::Galley>,
+    ) {
         let label = ui.interact(place, ui.next_auto_id(), Sense::hover());
         ui.skip_ahead_auto_ids(1);
         label.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text.text())
         });
         if text.elided {
-            with_tooltip(label, || LayoutJob {
-                text: text.text().to_owned(),
-                sections: text.job.sections.clone(),
-                ..Default::default()
-            });
+            words.explain(label);
         }
         if ui.is_rect_visible(place) {
-            let painter = ui.painter().with_clip_rect(clip);
-            painter.galley(place.min, text, theme::TEXT);
+            words::draw(&ui.painter().with_clip_rect(clip), place.min, text);
         }
     }
 
@@ -1201,9 +1371,9 @@ impl EsoundApp {
     fn empty_state(ui: &mut egui::Ui, icon: &str, title: &str, hint: &str) {
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.16).clamp(16.0, 96.0));
-            ui.label(RichText::new(icon).size(46.0).color(theme::ACCENT));
-            ui.label(RichText::new(title).font(theme::bold(19.0)));
-            ui.label(RichText::new(hint).size(14.0).color(theme::TEXT_DIM));
+            Words::new(icon, theme::regular(46.0), theme::ACCENT).show(ui);
+            Words::new(title, theme::bold(19.0), theme::TEXT).show(ui);
+            Words::new(hint, theme::regular(14.0), theme::TEXT_DIM).show(ui);
         });
     }
 
@@ -1219,7 +1389,7 @@ impl EsoundApp {
         let mut home = std::mem::take(&mut self.home);
         let to_continue = std::mem::take(&mut self.to_continue);
         let place = Place {
-            page: "",
+            page: &NAMELESS,
             row: Row::Plain,
             compact,
         };
@@ -1229,11 +1399,14 @@ impl EsoundApp {
         let action = self.page(ui, "home", |me, ui| {
             // Each part keeps its own identity when another one changes.
             let begun = ui.push_id("continue", |ui| {
+                if to_continue.items.is_empty() {
+                    return None;
+                }
                 let place = Place {
                     row: Row::Begun,
                     ..place
                 };
-                me.shelves(ui, &to_continue, None, place)
+                me.shelf(ui, &to_continue, None, place)
             });
             let mut action = begun.inner;
             let mut again = false;
@@ -1241,8 +1414,8 @@ impl EsoundApp {
                 Self::empty_state(
                     ui,
                     icons::MUSIC_NOTES,
-                    "Catálogo indisponível",
-                    "Confira sua conexão e tente de novo.",
+                    say().no_catalog,
+                    say().no_catalog_hint,
                 );
                 ui.vertical_centered(|ui| {
                     ui.add_space(6.0);
@@ -1270,10 +1443,14 @@ impl EsoundApp {
         action
     }
 
-    /// Without a shelf, it did not load.
+    /// Without a shelf, it did not load. What was there before is still better
+    /// than nothing.
     fn install_home(&mut self, part: HomePart, shelf: Option<Shelf>) {
-        if let Some((_, place)) = self.home.iter_mut().find(|(other, _)| *other == part) {
-            *place = shelf.ok_or(Awaited::Failed);
+        let shelf = shelf.ok_or(Awaited::Failed);
+        if let Some((_, place)) = self.home.iter_mut().find(|(other, _)| *other == part)
+            && (shelf.is_ok() || place.is_err())
+        {
+            *place = shelf;
         }
     }
 
@@ -1285,15 +1462,10 @@ impl EsoundApp {
             return;
         }
         let shown = begun.iter().filter(|begun| !begun.hidden);
-        let tracks: Vec<_> = shown.map(|begun| Arc::clone(&begun.track)).collect();
+        let shown = shown.map(|begun| Item::Track(Arc::clone(&begun.track), Shape::Square));
+        self.to_continue.items.clear();
+        self.to_continue.items.extend(shown);
         self.begun = begun;
-        self.to_continue.clear();
-        if !tracks.is_empty() {
-            self.to_continue.push(Shelf {
-                layout: Layout::Columns(1),
-                ..Shelf::of_tracks("Continuar ouvindo", tracks, Follow::Radio)
-            });
-        }
     }
 
     /// A line to type in. All of them look and work the same. A tap anywhere
@@ -1322,13 +1494,9 @@ impl EsoundApp {
             let inside = egui::StrokeKind::Inside;
             ui.painter().rect_stroke(rect, 22, outline, inside);
         }
-        ui.painter().text(
-            rect.left_center() + egui::vec2(24.0, 0.0),
-            egui::Align2::CENTER_CENTER,
-            icon,
-            egui::FontId::proportional(20.0),
-            color,
-        );
+        let icon = Words::new(icon, theme::regular(20.0), color);
+        let place = rect.left_center() + egui::vec2(24.0, 0.0);
+        icon.paint(ui, place, Align2::CENTER_CENTER);
 
         let mut end = ui.new_child(
             egui::UiBuilder::new()
@@ -1338,14 +1506,13 @@ impl EsoundApp {
         let (mut submitted, mut cleared) = (false, false);
         if !text.is_empty() {
             if let Some(label) = submit {
-                let label = plain(label, theme::bold(14.0), theme::BG);
-                let label = end.painter().layout_job(label);
+                let label = Words::new(label, theme::bold(14.0), theme::BG).lay_out(ui.ctx());
                 let size = egui::vec2(label.size().x + 24.0, 34.0);
                 submitted = Self::text_button(&mut end, size, label, 17, theme::ACCENT).clicked();
                 gap(&mut end, 0.0);
             }
             cleared =
-                Self::icon_button(&mut end, icons::X, 38.0, theme::TEXT_DIM, "Limpar").clicked();
+                Self::icon_button(&mut end, icons::X, 38.0, theme::TEXT_DIM, say().clear).clicked();
             if cleared {
                 text.clear();
             }
@@ -1359,19 +1526,32 @@ impl EsoundApp {
             ctx.options_mut(|o| std::mem::replace(&mut o.input_options.surrender_focus_on, on))
         };
         let before = cleared.then(|| surrender(egui::SurrenderFocusOn::Never));
+        let font = theme::regular(15.0);
+        let start = egui::Margin {
+            left: 44,
+            ..egui::Margin::ZERO
+        };
+        let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _| {
+            Words::typed(text.as_str(), font, theme::TEXT).lay_out(ui.ctx())
+        };
         let edit = egui::TextEdit::singleline(text)
             .id(id)
-            .hint_text(hint)
-            .font(egui::FontId::proportional(15.0))
-            .frame(Frame::NONE.inner_margin(egui::Margin {
-                left: 44,
-                ..egui::Margin::ZERO
-            }))
-            .align(egui::Align2::LEFT_CENTER)
+            .font(egui::FontId::from(font))
+            .layouter(&mut layouter)
+            .frame(Frame::NONE.inner_margin(start))
+            .align(Align2::LEFT_CENTER)
             .min_size(rect.size());
         let edit = ui.put(rect, edit);
         if let Some(before) = before {
             surrender(before);
+        }
+        if text.is_empty() {
+            let place = rect - start;
+            let color = ui.visuals().weak_text_color();
+            let hint = Words::new(hint, theme::regular(13.0), color);
+            let hint = hint.within(place.width(), 1).lay_out(ui.ctx());
+            let place = Align2::LEFT_CENTER.align_size_within_rect(hint.size(), place);
+            words::draw(ui.painter(), place.min, hint);
         }
         edit.widget_info(|| egui::WidgetInfo {
             label: Some(hint.to_owned()),
@@ -1392,21 +1572,21 @@ impl EsoundApp {
             ui,
             "search",
             icons::MAGNIFYING_GLASS,
-            "Música, artista ou podcast",
+            say().search_hint,
             &mut self.search_query,
-            new.then_some("Buscar"),
+            new.then_some(say().search),
         );
         if typed.cleared {
             typed.edit.request_focus();
         }
         if self.search_query.is_empty() && !self.submitted_query.is_empty() {
-            self.submitted_query.clear();
+            self.submitted_query = Text::default();
             self.results.clear();
             self.searching = false;
         }
         if typed.submitted {
             self.searching = true;
-            self.submitted_query = self.search_query.trim().to_owned();
+            self.submitted_query = self.search_query.trim().into();
             self.engine.search(self.submitted_query.clone());
         }
     }
@@ -1443,8 +1623,8 @@ impl EsoundApp {
             Self::empty_state(
                 ui,
                 icons::MAGNIFYING_GLASS,
-                "O que você quer ouvir?",
-                "Digite um nome e toque em Buscar.",
+                say().nothing_searched,
+                say().nothing_searched_hint,
             );
             return None;
         }
@@ -1452,8 +1632,8 @@ impl EsoundApp {
             Self::empty_state(
                 ui,
                 icons::MAGNIFYING_GLASS,
-                "Nenhum resultado",
-                "Confira a grafia ou tente uma busca diferente.",
+                say().nothing_found,
+                say().nothing_found_hint,
             );
             return None;
         }
@@ -1466,7 +1646,7 @@ impl EsoundApp {
         let shown = results.iter().find(|(tab, _)| *tab == self.search_tab);
         let action = shown.and_then(|(tab, shelves)| {
             let place = Place {
-                page: "",
+                page: &NAMELESS,
                 row: match tab {
                     SearchTab::Tracks => Row::Found,
                     _ => Row::Plain,
@@ -1481,10 +1661,10 @@ impl EsoundApp {
     }
 
     /// The songs of the open library tab. Playlists have their own pages.
-    fn library_songs(&mut self) -> &mut Vec<Arc<SavedTrack>> {
+    fn library_songs(&self) -> &Tracks {
         match self.library_tab {
-            LibraryTab::Downloads => &mut self.lib.downloads,
-            _ => &mut self.lib.favorites,
+            LibraryTab::Downloads => &self.lib.downloads,
+            _ => &self.lib.favorites,
         }
     }
 
@@ -1493,46 +1673,50 @@ impl EsoundApp {
             self.library_field(ui);
             ui.add_space(4.0);
         }
-        let (name, icon, title, hint) = match self.library_tab {
+        let (source, row, icon, title, hint): (Phrase, _, _, _, _) = match self.library_tab {
             LibraryTab::Playlists => {
                 self.ui_playlists(ui);
                 return None;
             }
             LibraryTab::Followed => return self.ui_followed(ui, compact),
             LibraryTab::Favorites => (
-                "Favoritas",
+                |say| say.favorites,
+                Row::Plain,
                 icons::HEART_STRAIGHT,
-                "Suas favoritas ficam aqui",
-                "Toque nos três pontos de uma música e escolha Favoritar.",
+                say().no_favorites,
+                say().no_favorites_hint,
             ),
             LibraryTab::Downloads => (
-                "Downloads",
+                |say| say.downloads,
+                Row::Saved,
                 icons::DOWNLOAD_SIMPLE,
-                "Ouça sem internet",
-                "Toque nos três pontos de uma música e escolha Baixar.",
+                say().no_downloads,
+                say().no_downloads_hint,
             ),
         };
-        // While they are drawn, the library has no downloads. Their rows
-        // therefore go without the mark that all of them would have.
-        let tracks = std::mem::take(self.library_songs());
-        let found = self.filter.find(&tracks);
-        let action = if tracks.is_empty() {
+        let tracks = Arc::clone(self.library_songs());
+        if tracks.is_empty() {
             self.filter.clear();
             Self::empty_state(ui, icon, title, hint);
-            None
-        } else if found.as_ref().is_some_and(Vec::is_empty) {
+            return None;
+        }
+        let found = self.filter.find(&tracks);
+        let some = found.as_ref().map(|places| places.as_slice());
+        if some.is_some_and(<[usize]>::is_empty) {
             Self::empty_state(
                 ui,
                 icons::MAGNIFYING_GLASS,
-                "Nenhuma música encontrada",
-                "Confira a grafia ou limpe a busca.",
+                say().no_match,
+                say().no_match_hint,
             );
-            None
-        } else {
-            self.track_rows(ui, &tracks, found.as_deref(), name, compact, |_, _| None)
+            return None;
+        }
+        let place = Place {
+            page: &NAMELESS,
+            row,
+            compact,
         };
-        *self.library_songs() = tracks;
-        action
+        self.track_list(ui, &tracks, some, place, &Source::Own(source))
     }
 
     fn ui_followed(&mut self, ui: &mut egui::Ui, compact: bool) -> Option<Action> {
@@ -1540,23 +1724,27 @@ impl EsoundApp {
             Self::empty_state(
                 ui,
                 icons::ARTIST,
-                "Quem você segue fica aqui",
-                "Abra um artista ou podcast e toque em Seguir.",
+                say().nobody_followed,
+                say().nobody_followed_hint,
             );
             return None;
         }
-        let followed = std::mem::take(&mut self.lib.followed);
+        let followed = Arc::clone(&self.lib.followed);
         let mut action = None;
         self.page(ui, "followed", |me, ui| {
             let height = Self::row_height(compact, false);
             shelves::rows(ui, height, followed.len(), |ui, i| {
                 let card = &followed[i];
-                if me.card_row(ui, card, height) {
+                // The app gave them this name, and not YouTube.
+                let kind = match &card.link {
+                    Link::Page(page) => pages::kind_name(page.kind),
+                    _ => &card.subtitle,
+                };
+                if me.card_row(ui, card, kind, height) {
                     action = Some(Action::Open(card.link.clone(), card.title.clone()));
                 }
             });
         });
-        self.lib.followed = followed;
         action
     }
 
@@ -1575,8 +1763,8 @@ impl EsoundApp {
                 return;
             }
             LibraryTab::Followed => return,
-            LibraryTab::Favorites => "Buscar nas favoritas",
-            LibraryTab::Downloads => "Buscar nos downloads",
+            LibraryTab::Favorites => say().search_favorites,
+            LibraryTab::Downloads => say().search_downloads,
         };
         if !self.library_songs().is_empty() {
             let icon = icons::MAGNIFYING_GLASS;
@@ -1586,8 +1774,8 @@ impl EsoundApp {
 
     fn new_playlist(&mut self, ui: &mut egui::Ui) -> Option<u64> {
         let name = &mut self.new_playlist_name;
-        let (icon, hint) = (icons::LIST_PLUS, "Nova playlist");
-        if !Self::text_field(ui, "new_playlist", icon, hint, name, Some("Criar")).submitted {
+        let (icon, hint) = (icons::LIST_PLUS, say().new_playlist);
+        if !Self::text_field(ui, "new_playlist", icon, hint, name, Some(say().create)).submitted {
             return None;
         }
         let id = self.lib.create_playlist(&self.new_playlist_name);
@@ -1600,8 +1788,8 @@ impl EsoundApp {
             Self::empty_state(
                 ui,
                 icons::PLAYLIST,
-                "Crie sua primeira playlist",
-                "Escolha um nome acima para começar.",
+                say().no_playlists,
+                say().no_playlists_hint,
             );
             return;
         }
@@ -1614,13 +1802,9 @@ impl EsoundApp {
                 let (rect, response) =
                     ui.allocate_exact_size(egui::vec2(ui.available_width(), 60.0), Sense::click());
                 ui.painter().rect_filled(rect, 12, theme::BG_PANEL);
-                ui.painter().text(
-                    rect.left_center() + egui::vec2(25.0, 0.0),
-                    egui::Align2::CENTER_CENTER,
-                    icons::PLAYLIST,
-                    egui::FontId::proportional(24.0),
-                    theme::ACCENT,
-                );
+                let icon = Words::new(icons::PLAYLIST, theme::regular(24.0), theme::ACCENT);
+                let place = rect.left_center() + egui::vec2(25.0, 0.0);
+                icon.paint(ui, place, Align2::CENTER_CENTER);
                 let mut actions = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(rect)
@@ -1631,19 +1815,19 @@ impl EsoundApp {
                     icons::TRASH,
                     44.0,
                     theme::TEXT_DIM,
-                    "Excluir playlist",
+                    say().delete_playlist,
                 );
                 let text = rect
                     .with_min_x(rect.left() + 50.0)
                     .with_max_x(trash.rect.left());
-                let count = track_count(list.tracks.len());
+                let count = (say().song_count)(list.tracks.len());
                 Self::metadata(
                     ui,
                     text,
                     egui::Align::Min,
-                    plain(&list.name, FontId::proportional(15.0), theme::TEXT),
+                    Words::new(&list.name, theme::regular(15.0), theme::TEXT),
                     1,
-                    plain(count, FontId::proportional(12.5), theme::TEXT_DIM),
+                    Words::new(&count, theme::regular(12.5), theme::TEXT_DIM),
                 );
                 if trash.clicked() {
                     delete = Some(list.id);
@@ -1661,51 +1845,31 @@ impl EsoundApp {
     }
 
     fn ui_playlist(&mut self, ui: &mut egui::Ui, id: u64, compact: bool) -> Option<Action> {
-        // Move them out for as long as they are drawn, instead of cloning them.
-        let (name, tracks) = match self.lib.playlist_mut(id) {
-            Some(list) if !list.tracks.is_empty() => (
-                std::mem::take(&mut list.name),
-                std::mem::take(&mut list.tracks),
-            ),
-            _ => {
-                Self::empty_state(
-                    ui,
-                    icons::PLAYLIST,
-                    "Playlist vazia",
-                    "Toque nos três pontos de uma música para adicioná-la.",
-                );
-                return None;
-            }
+        let list = self.lib.playlist(id);
+        let Some(list) = list.filter(|list| !list.tracks.is_empty()) else {
+            Self::empty_state(
+                ui,
+                icons::PLAYLIST,
+                say().empty_playlist,
+                say().empty_playlist_hint,
+            );
+            return None;
         };
-        let action = self.track_list(ui, &tracks, &name, compact, |_, ui| {
-            Self::play_all_button(ui, &tracks, &name)
-        });
-        if let Some(list) = self.lib.playlist_mut(id) {
-            (list.name, list.tracks) = (name, tracks);
-        }
-        action
+        // The page shares them with the library.
+        let (name, tracks) = (list.name.clone(), Arc::clone(&list.tracks));
+        let place = Place {
+            page: &name,
+            row: Row::Plain,
+            compact,
+        };
+        self.track_list(ui, &tracks, None, place, &Source::Place(name.clone()))
     }
 
-    fn play_all_button(
-        ui: &mut egui::Ui,
-        tracks: &[Arc<SavedTrack>],
-        name: &str,
-    ) -> Option<Action> {
-        if tracks.is_empty() {
-            return None;
-        }
-        let label = format!("{}  Tocar tudo", icons::PLAY);
-        let label = ui
-            .painter()
-            .layout_job(plain(label, theme::bold(15.0), theme::BG));
-        let size = egui::vec2(156.0, 44.0);
-        let button = Self::text_button(ui, size, label, 22, theme::ACCENT);
-        button.clicked().then(|| Action::Play {
-            tracks: tracks.to_vec(),
-            index: 0,
-            follow: Follow::Nothing,
-            source: name.to_owned(),
-        })
+    fn play_all_button(ui: &mut egui::Ui) -> bool {
+        let label = [icons::PLAY, "  ", say().play_all].map(|part| (part, theme::BG));
+        let label = Words::of(&label, theme::bold(15.0)).lay_out(ui.ctx());
+        let size = egui::vec2(label.size().x + 40.0, 44.0);
+        Self::text_button(ui, size, label, 22, theme::ACCENT).clicked()
     }
 
     // --- chrome: top bar, side nav, bottom nav, player bars -----------
@@ -1718,7 +1882,7 @@ impl EsoundApp {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 if !self.back.is_empty()
-                    && Self::icon_button(ui, icons::ARROW_LEFT, 42.0, theme::TEXT, "Voltar")
+                    && Self::icon_button(ui, icons::ARROW_LEFT, 42.0, theme::TEXT, say().back)
                         .clicked()
                 {
                     self.go_back();
@@ -1726,6 +1890,7 @@ impl EsoundApp {
                 match self.screen {
                     Screen::Home => {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.update_button(ui);
                             self.app_buttons(ui);
                             let rest = egui::Layout::left_to_right(egui::Align::Center);
                             ui.with_layout(rest, |ui| self.brand(ui));
@@ -1734,15 +1899,15 @@ impl EsoundApp {
                     Screen::Search => self.search_field(ui),
                     Screen::Library => self.library_tabs(ui),
                     Screen::Playlist(id) => {
-                        if let Some(list) = self.lib.playlist_mut(id) {
-                            let name = RichText::new(&list.name).font(theme::bold(22.0));
-                            ui.add(egui::Label::new(name).truncate().selectable(false));
+                        if let Some(list) = self.lib.playlist(id) {
+                            let name = Words::new(&list.name, theme::bold(22.0), theme::TEXT);
+                            name.show_line(ui, false);
                         }
                     }
                     Screen::Page(number) => {
                         if let Some(name) = self.page_name(number) {
-                            let name = RichText::new(name).font(theme::bold(22.0));
-                            ui.add(egui::Label::new(name).truncate().selectable(false));
+                            let name = Words::new(name, theme::bold(22.0), theme::TEXT);
+                            name.show_line(ui, false);
                         }
                     }
                 }
@@ -1750,51 +1915,68 @@ impl EsoundApp {
         );
     }
 
-    fn brand(&self, ui: &mut egui::Ui) {
-        ui.add(egui::Image::new(&self.icon).fit_to_exact_size(Vec2::splat(32.0)));
-        ui.add_space(2.0);
-        let name = RichText::new(crate::NAME).font(theme::bold(24.0));
-        ui.add(egui::Label::new(name).truncate().selectable(false));
+    fn app_icon(&self, ui: &mut egui::Ui) {
+        let (icon, picture) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+        picture.widget_info(|| egui::WidgetInfo::new(egui::Role::Image));
+        paint_texture(ui, &self.icon, icon, 0);
     }
 
-    /// What concerns the app itself, and not the music in it.
+    fn brand(&self, ui: &mut egui::Ui) {
+        self.app_icon(ui);
+        ui.add_space(2.0);
+        // The narrowest phones have no room for the name, and others have none
+        // beside the button for a new version.
+        let name = Words::new(crate::NAME, theme::bold(24.0), theme::TEXT);
+        if name.lay_out(ui.ctx()).size().x <= ui.available_width() {
+            name.show_line(ui, false);
+        }
+    }
+
+    /// What concerns the app itself, and not the music in it, besides the button
+    /// for a new version.
     fn app_buttons(&mut self, ui: &mut egui::Ui) {
-        self.update_button(ui);
         let color = if self.lib.tunnel.is_some() {
             theme::ACCENT
         } else {
             theme::TEXT_DIM
         };
         let shield = icons::SHIELD_CHECK;
-        if Self::icon_button(ui, shield, 42.0, color, "Túnel do YouTube").clicked() {
+        if Self::icon_button(ui, shield, 42.0, color, say().tunnel).clicked() {
             self.tunnel_dialog = TunnelDialog::Open;
+        }
+        let globe = icons::TRANSLATE;
+        if Self::icon_button(ui, globe, 42.0, theme::TEXT_DIM, say().language).clicked() {
+            self.choosing_language = true;
         }
     }
 
     /// One button for all of it: look for a new version, fetch and install it.
     fn update_button(&mut self, ui: &mut egui::Ui) {
+        let percent;
         let (label, fill, color) = match &self.update {
-            UpdateState::Idle => (Cow::Borrowed(""), Color32::TRANSPARENT, theme::TEXT_DIM),
-            UpdateState::Checking => ("".into(), Color32::TRANSPARENT, theme::TEXT_FAINT),
-            UpdateState::Available(_) => (" Atualizar".into(), theme::ACCENT, theme::BG),
-            UpdateState::Installing(_, share) if *share < 1.0 => {
-                let percent = format!(" {:.0}%", share * 100.0);
-                (percent.into(), theme::BG_ELEV, theme::TEXT)
+            UpdateState::Idle => ("", Color32::TRANSPARENT, theme::TEXT_DIM),
+            UpdateState::Checking => ("", Color32::TRANSPARENT, theme::TEXT_FAINT),
+            UpdateState::Available(..) => (say().update, theme::ACCENT, theme::BG),
+            UpdateState::Installing(_, 100) => (say().installing, theme::BG_ELEV, theme::TEXT),
+            UpdateState::Installing(_, share) => {
+                percent = format_smolstr!("{share}%");
+                (&*percent, theme::BG_ELEV, theme::TEXT)
             }
-            UpdateState::Installing(..) => (" Instalar".into(), theme::BG_ELEV, theme::TEXT),
         };
-        let font = FontId::proportional(if label.is_empty() { 22.0 } else { 14.0 });
-        let text = format!("{}{label}", icons::ARROWS_CLOCKWISE);
-        let text = ui.painter().layout_job(plain(text, font, color));
+        let font = theme::regular(if label.is_empty() { 22.0 } else { 14.0 });
+        let gap = if label.is_empty() { "" } else { " " };
+        let text = [icons::ARROWS_CLOCKWISE, gap, label].map(|part| (part, color));
+        let text = Words::of(&text, font).lay_out(ui.ctx());
         let size = text.size() + 2.0 * ui.spacing().button_padding;
         let size = size.max(egui::vec2(42.0, 36.0));
         let (rect, button) = ui.allocate_exact_size(size, Sense::click());
-        let name = "Atualizar o app";
+        let name = say().update_app;
         button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
         ui.painter().rect_filled(rect, 18, fill);
-        let place = egui::Align2::CENTER_CENTER.align_size_within_rect(text.size(), rect);
-        ui.painter().galley(place.min, text, color);
-        if !with_tooltip(button, || name).clicked() {
+        let place = Align2::CENTER_CENTER.align_size_within_rect(text.size(), rect);
+        words::draw(ui.painter(), place.min, text);
+        let name = Words::new(name, TOOLTIP, theme::TEXT);
+        if !name.explain(button).clicked() {
             return;
         }
         match &self.update {
@@ -1805,32 +1987,39 @@ impl EsoundApp {
             }
             // Say what comes out of the check that already runs.
             UpdateState::Checking => self.update_asked = true,
-            UpdateState::Installing(_, share) if *share < 1.0 => {}
-            UpdateState::Available(update) | UpdateState::Installing(update, _) => {
-                self.install_update(Arc::clone(update));
+            UpdateState::Installing(_, 0..100) => {}
+            UpdateState::Available(update, percent) | UpdateState::Installing(update, percent) => {
+                self.install_update(Arc::clone(update), *percent);
             }
         }
     }
 
-    fn install_update(&mut self, update: Arc<Update>) {
-        let dir = self.store.dir().to_owned();
+    fn install_update(&mut self, update: Arc<Update>, percent: u8) {
+        let dir = Arc::clone(self.store.dir());
         self.engine.install_update(Arc::clone(&update), dir);
-        self.update = UpdateState::Installing(update, 0.0);
-        // Android ends the app, and it can only come back with a tap.
-        if cfg!(target_os = "android") {
-            self.notify("O app fecha para atualizar. Depois é só abrir de novo.");
+        self.update = UpdateState::Installing(update, percent);
+        #[cfg(target_os = "android")]
+        self.notify(crate::media_session::way_back());
+    }
+
+    /// Without an error, the listener has changed their mind.
+    fn keep_this_version(&mut self, error: Option<anyhow::Error>) {
+        if let UpdateState::Installing(update, percent) = &self.update {
+            self.update = UpdateState::Available(Arc::clone(update), *percent);
         }
+        // What it says until now is that the app is about to close.
+        self.notice = error.map(|error| (why_no_update(&error), None));
     }
 
     fn library_tabs(&mut self, ui: &mut egui::Ui) {
         let beside = Self::field_beside_tabs(ui);
         let tabs = [
-            (LibraryTab::Favorites, "Favoritas"),
-            (LibraryTab::Playlists, "Playlists"),
-            (LibraryTab::Downloads, "Downloads"),
-            (LibraryTab::Followed, "Seguindo"),
+            (LibraryTab::Favorites, say().favorites),
+            (LibraryTab::Playlists, say().playlists),
+            (LibraryTab::Downloads, say().downloads),
+            (LibraryTab::Followed, say().followed),
         ];
-        if Self::chips(ui, "library tabs", tabs, &mut self.library_tab) {
+        if Self::chips(ui, "library tabs", tabs.into_iter(), &mut self.library_tab) {
             self.filter.clear();
         }
         if beside {
@@ -1846,6 +2035,7 @@ impl EsoundApp {
         let (mut rest, _) = ui.allocate_exact_size(size, Sense::hover());
         let width = rest.width() / TABS.len() as f32;
         for (screen, icon, label) in TABS {
+            let label = label(say());
             let rect;
             (rect, rest) = rest.split_left_right_at_x(rest.left() + width);
             let selected = self.tab() == screen;
@@ -1866,20 +2056,11 @@ impl EsoundApp {
                     theme::ACCENT_DIM,
                 );
             }
-            ui.painter().text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                icon,
-                egui::FontId::proportional(23.0),
-                color,
-            );
-            ui.painter().text(
-                rect.center_bottom() - egui::vec2(0.0, 11.0),
-                egui::Align2::CENTER_CENTER,
-                label,
-                egui::FontId::proportional(11.5),
-                color,
-            );
+            let icon = Words::new(icon, theme::regular(23.0), color);
+            icon.paint(ui, center, Align2::CENTER_CENTER);
+            let label = Words::new(label, theme::regular(11.5), color);
+            let place = rect.center_bottom() - egui::vec2(0.0, 11.0);
+            label.paint(ui, place, Align2::CENTER_CENTER);
             if resp.clicked() {
                 self.open_tab(screen);
             }
@@ -1892,14 +2073,24 @@ impl EsoundApp {
         let heights = egui::Rangef::new(184.0, 276.0);
         let room = heights.clamp(ui.available_height());
         let space = |least, most| egui::remap(room, heights, least..=most);
+        // With a name, the button for a new version has a line of its own above
+        // the others, or else the place of the name of the app.
+        let is_named = !matches!(self.update, UpdateState::Idle | UpdateState::Checking);
+        let has_line = is_named && ui.available_height() >= heights.max + 44.0;
         ui.add_space(space(0.0, 8.0));
         ui.horizontal(|ui| {
             ui.set_height(36.0);
-            self.brand(ui);
+            if is_named && !has_line {
+                self.app_icon(ui);
+                self.update_button(ui);
+            } else {
+                self.brand(ui);
+            }
         });
         gap(ui, space(4.0, 20.0));
         let tab = space(34.0, 40.0);
         for (screen, icon, label) in TABS {
+            let label = label(say());
             let selected = self.tab() == screen;
             let (text, fill) = if selected {
                 (theme::TEXT, theme::BG_ELEV)
@@ -1912,13 +2103,11 @@ impl EsoundApp {
                 egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
             });
             ui.painter().rect_filled(rect, 10, fill);
-            let name = format!("{icon}   {label}");
-            let name = plain(name, FontId::proportional(14.0), text);
-            let name = ui.painter().layout_job(name);
-            let place = egui::Align2::LEFT_CENTER;
-            let place =
-                place.align_size_within_rect(name.size(), rect.with_min_x(rect.left() + 12.0));
-            ui.painter().galley(place.min, name, text);
+            let name = [icon, "   ", label].map(|part| (part, text));
+            let name = Words::of(&name, theme::regular(14.0)).lay_out(ui.ctx());
+            let place = rect.with_min_x(rect.left() + 12.0);
+            let place = Align2::LEFT_CENTER.align_size_within_rect(name.size(), place);
+            words::draw(ui.painter(), place.min, name);
             if btn.clicked() {
                 self.open_tab(screen);
             }
@@ -1926,7 +2115,15 @@ impl EsoundApp {
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.add_space(space(0.0, 8.0));
-            ui.horizontal(|ui| self.app_buttons(ui));
+            ui.horizontal(|ui| {
+                if !is_named {
+                    self.update_button(ui);
+                }
+                self.app_buttons(ui);
+            });
+            if has_line {
+                self.update_button(ui);
+            }
         });
     }
 
@@ -1956,9 +2153,9 @@ impl EsoundApp {
     /// What keeps the song from playing, if anything does.
     fn playback_status(&self, playback: &Playback) -> Option<&'static str> {
         if playback.loading {
-            Some("Carregando…")
+            Some(say().loading)
         } else {
-            self.playback_error
+            self.playback_error.map(|error| error(say()))
         }
     }
 
@@ -1969,18 +2166,18 @@ impl EsoundApp {
             rect.left_center() + egui::vec2(22.0, 0.0),
             Vec2::splat(44.0),
         );
-        self.paint_cover(ui, track.cover.as_deref(), cover, 8, Fit::Whole);
+        self.paint_cover(ui, track.cover.as_ref(), cover, 8, Fit::Whole);
         let text = rect.with_min_x(cover.right() + 11.0);
         let subtitle = self.playback_status(playback).unwrap_or(&track.artist);
         Self::metadata(
             ui,
             text,
             egui::Align::Min,
-            plain(&track.title, FontId::proportional(15.0), theme::TEXT),
+            Words::new(&track.title, theme::regular(15.0), theme::TEXT),
             1,
-            plain(
+            Words::new(
                 subtitle,
-                FontId::proportional(12.5),
+                theme::regular(12.5),
                 Color32::from_white_alpha(190),
             ),
         );
@@ -1995,7 +2192,11 @@ impl EsoundApp {
     ) -> bool {
         let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
         response.widget_info(|| {
-            let label = if playback.paused { "Tocar" } else { "Pausar" };
+            let label = if playback.paused {
+                say().play
+            } else {
+                say().pause
+            };
             egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
         });
         let radius = size
@@ -2010,17 +2211,13 @@ impl EsoundApp {
                 .color(color)
                 .paint_at(ui, rect.shrink(size * 0.28));
         } else {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                if playback.paused {
-                    icons::PLAY
-                } else {
-                    icons::PAUSE
-                },
-                egui::FontId::proportional(size * 0.5),
-                color,
-            );
+            let icon = if playback.paused {
+                icons::PLAY
+            } else {
+                icons::PAUSE
+            };
+            let icon = Words::new(icon, theme::regular(size * 0.5), color);
+            icon.paint(ui, rect.center(), Align2::CENTER_CENTER);
         }
         response.clicked()
     }
@@ -2049,7 +2246,7 @@ impl EsoundApp {
             self.bit_button(ui, playback, bit, false);
             gap(ui, space);
         }
-        if Self::icon_button(ui, icons::SKIP_BACK, step, theme::TEXT, "Anterior").clicked() {
+        if Self::icon_button(ui, icons::SKIP_BACK, step, theme::TEXT, say().previous).clicked() {
             self.prev_track();
         }
         gap(ui, space);
@@ -2068,20 +2265,19 @@ impl EsoundApp {
     fn bit_button(&mut self, ui: &mut egui::Ui, playback: &Playback, size: f32, forward: bool) {
         const BIT: Duration = Duration::from_secs(15);
         let (icon, name) = if forward {
-            (icons::FORWARD_A_BIT, "Avançar 15 segundos")
+            (icons::FORWARD_A_BIT, say().forward_a_bit)
         } else {
-            (icons::BACK_A_BIT, "Voltar 15 segundos")
+            (icons::BACK_A_BIT, say().back_a_bit)
         };
         let button = ui.add_enabled_ui(playback.ready, |ui| {
             // Larger than the others, for the number in it.
             let button = Self::icon_button(ui, "", size, theme::TEXT, name);
             for (text, font) in [
-                (icon, egui::FontId::proportional(size * 0.68)),
+                (icon, theme::regular(size * 0.68)),
                 ("15", theme::bold(size * 0.23)),
             ] {
-                let center = egui::Align2::CENTER_CENTER;
-                let place = button.rect.center();
-                ui.painter().text(place, center, text, font, theme::TEXT);
+                let text = Words::new(text, font, theme::TEXT);
+                text.paint(ui, button.rect.center(), Align2::CENTER_CENTER);
             }
             button
         });
@@ -2098,7 +2294,7 @@ impl EsoundApp {
     /// A radio finds more songs when it runs out of them, and other queues end.
     fn next_button(&mut self, ui: &mut egui::Ui, size: f32) {
         let next = ui.add_enabled_ui(self.queue.goes_on(), |ui| {
-            Self::icon_button(ui, icons::SKIP_FORWARD, size, theme::TEXT, "Próxima")
+            Self::icon_button(ui, icons::SKIP_FORWARD, size, theme::TEXT, say().next)
         });
         if next.inner.clicked() {
             self.next_track();
@@ -2113,24 +2309,16 @@ impl EsoundApp {
         playback.draw_at(ui.ctx(), playback.position.as_secs_f32().floor() + 1.0);
         let rect = times.with_max_y(times.top() + 14.0);
         let dim = Color32::from_white_alpha(190);
-        for (align, seconds) in [
-            (egui::Align2::LEFT_CENTER, progress * total),
-            (egui::Align2::RIGHT_CENTER, total),
+        for (align, place, seconds) in [
+            (Align2::LEFT_CENTER, rect.left_center(), progress * total),
+            (Align2::RIGHT_CENTER, rect.right_center(), total),
         ] {
-            let font = egui::FontId::proportional(12.0);
             let time = clock(seconds as u32);
-            let time = ui.painter().layout_no_wrap(time, font, dim);
-            let place = align.align_size_within_rect(time.size(), rect);
-            ui.painter().galley(place.min, time, dim);
+            Words::new(&time, theme::regular(12.0), dim).paint(ui, place, align);
         }
         if let Some(status) = self.playback_status(playback) {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                status,
-                egui::FontId::proportional(13.0),
-                theme::TEXT,
-            );
+            let status = Words::new(status, theme::regular(13.0), theme::TEXT);
+            status.paint(ui, rect.center(), Align2::CENTER_CENTER);
         }
     }
 
@@ -2147,7 +2335,7 @@ impl EsoundApp {
         let resp = ui.interact(hit, ui.make_persistent_id("scrub_bar"), sense);
         resp.widget_info(|| {
             let seconds = playback.position.as_secs_f64();
-            egui::WidgetInfo::slider(playback.ready, seconds, "Posição na música")
+            egui::WidgetInfo::slider(playback.ready, seconds, say().position)
         });
 
         // Visual preview follows the pointer during a drag so the
@@ -2199,11 +2387,11 @@ impl EsoundApp {
             Sense::click_and_drag(),
         );
         open.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Abrir o player")
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), say().open_player)
         });
         let tint = self
-            .load_cover(playback.track.cover.as_deref())
-            .map_or(theme::BG_ELEV, |(_, tint)| tint);
+            .load_cover(playback.track.cover.as_ref())
+            .map_or(theme::BG_ELEV, |artwork| artwork.tint);
         ui.painter().rect_filled(card, 12, tint);
         let line = Rect::from_min_max(
             egui::pos2(card.left() + 10.0, card.bottom() - 2.5),
@@ -2250,9 +2438,9 @@ impl EsoundApp {
         let side = bar.width() * 0.3;
         let song = bar.with_max_x(bar.left() + side - 24.0);
         let open = ui.interact(song, ui.make_persistent_id("open"), Sense::click());
-        let name = "Abrir o player";
+        let name = say().open_player;
         open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
-        let open = with_tooltip(open, || name);
+        let open = Words::new(name, TOOLTIP, theme::TEXT).explain(open);
         self.current_song(ui, song, playback);
         if open.clicked() {
             self.now_playing.open();
@@ -2276,7 +2464,7 @@ impl EsoundApp {
             let mut volume = p.volume;
             let slider = ui.add(egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false));
             slider.widget_info(|| {
-                egui::WidgetInfo::slider(ui.is_enabled(), f64::from(volume), "Volume")
+                egui::WidgetInfo::slider(ui.is_enabled(), f64::from(volume), say().volume)
             });
             p.set_volume(volume);
             // Not at every step on the way there.
@@ -2284,11 +2472,7 @@ impl EsoundApp {
                 self.lib.volume = Some(volume);
                 self.store.save(&self.lib);
             }
-            ui.label(
-                RichText::new(icons::SPEAKER_HIGH)
-                    .size(16.0)
-                    .color(theme::TEXT_DIM),
-            );
+            Words::new(icons::SPEAKER_HIGH, theme::regular(16.0), theme::TEXT_DIM).show(ui);
         }
     }
 
@@ -2313,83 +2497,74 @@ impl EsoundApp {
         let Some(track) = self.menu.take() else {
             return;
         };
-        // An icon, what it does, and to what.
-        let mut choices: Vec<(&str, &str, &str, Choice<'_>)> = Vec::new();
-        let mut add = |icon, label, choice| choices.push((icon, label, "", choice));
-        if self.lib.is_favorite(track.id) {
-            add(
-                icons::HEART_FILLED,
-                "Remover das favoritas",
-                Choice::Favorite,
-            );
+        let id = track.id;
+        let favorite = if self.lib.is_favorite(id) {
+            (icons::HEART_FILLED, say().remove_favorite)
         } else {
-            add(icons::HEART_STRAIGHT, "Favoritar", Choice::Favorite);
-        }
-        if self
-            .displayed_track()
-            .is_some_and(|current| current.id != track.id)
-        {
-            add(icons::PLAY_NEXT, "Tocar a seguir", Choice::PlayNext);
-        }
-        add(
-            icons::LIST_PLUS,
-            "Adicionar à playlist",
-            Choice::AddToPlaylist,
-        );
-        if let Screen::Playlist(id) = self.screen
-            && !self.now_playing.is_open()
-        {
-            let choice = Choice::RemoveFromPlaylist(id);
-            add(icons::TRASH, "Remover desta playlist", choice);
-        }
-        if self.lib.local_path(track.id).is_some() {
-            add(
-                icons::DOWNLOADED,
-                "Remover download",
-                Choice::RemoveDownload,
-            );
-        } else if self.downloading.contains(&track.id) {
-            add(icons::DOWNLOAD_SIMPLE, "Baixando…", Choice::Download);
+            (icons::HEART_STRAIGHT, say().add_favorite)
+        };
+        let current = self.displayed_track();
+        let is_other = current.is_some_and(|current| current.id != id);
+        let playlist = match self.screen {
+            Screen::Playlist(list) if !self.now_playing.is_open() => Some(list),
+            _ => None,
+        };
+        let download = if self.lib.local_path(id).is_some() {
+            let choice = Choice::RemoveDownload;
+            (icons::DOWNLOADED, say().remove_download, choice)
+        } else if self.downloading.contains(&id) {
+            (icons::DOWNLOAD_SIMPLE, say().downloading, Choice::Download)
         } else {
-            add(icons::DOWNLOAD_SIMPLE, "Baixar", Choice::Download);
-        }
-        if track.kind == Kind::Episode {
-            // One that plays again is not over.
-            if self.heard.contains(&track.id) && self.begun(track.id).is_none() {
-                add(
-                    icons::CIRCLE,
-                    "Marcar como não ouvido",
-                    Choice::Heard(false),
-                );
-            } else {
-                add(icons::CHECK, "Marcar como ouvido", Choice::Heard(true));
-            }
-        }
-        let mut lead = |icon, name, choice| choices.push((icon, "Ver ", name, choice));
-        for page in &track.pages {
+            (icons::DOWNLOAD_SIMPLE, say().download, Choice::Download)
+        };
+        // One that plays again is not over.
+        let heard = if self.heard.contains(id) && self.begun(id).is_none() {
+            let choice = Choice::Heard(false);
+            (icons::CIRCLE, say().mark_unheard, choice)
+        } else {
+            (icons::CHECK, say().mark_heard, Choice::Heard(true))
+        };
+        let to_do = [
+            Some((favorite.0, favorite.1, Choice::Favorite)),
+            is_other.then_some((icons::PLAY_NEXT, say().play_next, Choice::PlayNext)),
+            Some((
+                icons::LIST_PLUS,
+                say().add_to_playlist,
+                Choice::AddToPlaylist,
+            )),
+            playlist.map(|list| {
+                let choice = Choice::RemoveFromPlaylist(list);
+                (icons::TRASH, say().remove_from_playlist, choice)
+            }),
+            Some(download),
+            (track.kind == Kind::Episode).then_some(heard),
+        ];
+        let pages = track.pages.iter().map(|page| {
             let icon = match page.kind {
                 PageKind::Artist | PageKind::Channel => icons::ARTIST,
                 PageKind::Podcast => icons::PODCAST,
                 PageKind::Album | PageKind::Playlist | PageKind::List => icons::ALBUM,
             };
-            lead(icon, &page.name, Choice::Page(page));
-        }
+            (icon, &page.name, Choice::Page(page))
+        });
         // Songs from the catalog do not know any page of YouTube Music.
-        if track.pages.is_empty() {
-            if !track.artist.is_empty() {
-                lead(icons::ARTIST, &track.artist, Choice::Maker);
-            }
-            if track.album_id != 0 && !track.album.is_empty() {
-                lead(icons::ALBUM, &track.album, Choice::Album);
-            }
-        }
+        let is_known = track.pages.is_empty();
+        let maker = is_known && !track.artist.is_empty();
+        let album = is_known && track.album_id != 0 && !track.album.is_empty();
+        let known = [
+            maker.then_some((icons::ARTIST, &track.artist, Choice::Maker)),
+            album.then_some((icons::ALBUM, &track.album, Choice::Album)),
+        ];
+        // An icon, what it does, and to what.
+        let to_do = to_do.into_iter().flatten();
+        let to_do = to_do.map(|(icon, label, choice)| (icon, [label, ""], choice));
+        let to_see = pages.chain(known.into_iter().flatten());
+        let to_see = to_see.map(|(icon, name, choice)| (icon, [say().see, name], choice));
+        let choices = to_do.chain(to_see);
 
         let id = egui::Id::unique("track_menu");
         let mut area = egui::Modal::default_area(id);
-        let mut frame = Frame::new()
-            .fill(theme::BG_PANEL)
-            .corner_radius(18)
-            .inner_margin(16);
+        let mut frame = window();
         let mut width = 340.0;
         let insets = insets(ctx);
         let screen = ctx.viewport_rect() - insets;
@@ -2405,67 +2580,57 @@ impl EsoundApp {
             };
             frame.inner_margin.bottom += insets.bottom;
         }
-        let modal = egui::Modal::new(id)
-            .area(area)
-            .frame(frame)
-            .backdrop_color(BACKDROP)
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                let (song, _) = ui.allocate_exact_size(egui::vec2(width, 52.0), Sense::hover());
-                let cover = Rect::from_min_size(song.min, Vec2::splat(46.0));
-                self.paint_cover(ui, track.cover.as_deref(), cover, 8, Fit::Whole);
-                let text = cover
-                    .with_min_x(cover.right() + 11.0)
-                    .with_max_x(song.right());
-                Self::metadata(
-                    ui,
-                    text,
-                    egui::Align::Min,
-                    plain(&track.title, FontId::proportional(15.0), theme::TEXT),
-                    1,
-                    plain(&track.artist, FontId::proportional(12.5), theme::TEXT_DIM),
-                );
-                gap(ui, 6.0);
-                let row = |ui: &mut egui::Ui, icon: &str, label: String| {
-                    let (row, response) =
-                        ui.allocate_exact_size(egui::vec2(width, 48.0), Sense::click());
-                    gap(ui, 0.0);
-                    let text = row.with_min_x(row.left() + 57.0);
-                    let label = plain(label, FontId::proportional(15.5), theme::TEXT);
-                    let label = one_line(ui, label, text.width());
-                    response.widget_info(|| {
-                        let label = label.text();
-                        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
-                    });
-                    if response.hovered() || response.is_pointer_button_down_on() {
-                        ui.painter().rect_filled(row, 10, theme::BG_ELEV);
-                    }
-                    ui.painter().text(
-                        row.left_center() + egui::vec2(23.0, 0.0),
-                        egui::Align2::CENTER_CENTER,
-                        icon,
-                        egui::FontId::proportional(23.0),
-                        theme::TEXT_DIM,
-                    );
-                    let place = egui::Align2::LEFT_CENTER;
-                    let place = place.align_size_within_rect(label.size(), text);
-                    Self::label(ui, row, place, label);
-                    response.clicked()
-                };
-                let mut chosen = None;
-                // A phone held sideways is not high enough for all of them.
-                theme::short_list(screen.height() - 110.0).show(ui, |ui| {
-                    for (i, (icon, label, name, _)) in choices.iter().enumerate() {
-                        if row(ui, icon, [*label, *name].concat()) {
-                            chosen = Some(i);
-                        }
-                    }
+        let modal = modal(ctx, area, frame, |ui| {
+            ui.set_width(width);
+            let (song, _) = ui.allocate_exact_size(egui::vec2(width, 52.0), Sense::hover());
+            let cover = Rect::from_min_size(song.min, Vec2::splat(46.0));
+            self.paint_cover(ui, track.cover.as_ref(), cover, 8, Fit::Whole);
+            let text = cover
+                .with_min_x(cover.right() + 11.0)
+                .with_max_x(song.right());
+            Self::metadata(
+                ui,
+                text,
+                egui::Align::Min,
+                Words::new(&track.title, theme::regular(15.0), theme::TEXT),
+                1,
+                Words::new(&track.artist, theme::regular(12.5), theme::TEXT_DIM),
+            );
+            gap(ui, 6.0);
+            let row = |ui: &mut egui::Ui, icon: &str, label: [&str; 2]| {
+                let (row, response) =
+                    ui.allocate_exact_size(egui::vec2(width, 48.0), Sense::click());
+                gap(ui, 0.0);
+                let text = row.with_min_x(row.left() + 57.0);
+                let words = label.map(|part| (part, theme::TEXT));
+                let words = Words::of(&words, theme::regular(15.5)).within(text.width(), 1);
+                let label = words.lay_out(ui.ctx());
+                response.widget_info(|| {
+                    let label = label.text();
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
                 });
-                chosen
+                if response.hovered() || response.is_pointer_button_down_on() {
+                    ui.painter().rect_filled(row, 10, theme::BG_ELEV);
+                }
+                let icon = Words::new(icon, theme::regular(23.0), theme::TEXT_DIM);
+                let place = row.left_center() + egui::vec2(23.0, 0.0);
+                icon.paint(ui, place, Align2::CENTER_CENTER);
+                let place = Align2::LEFT_CENTER.align_size_within_rect(label.size(), text);
+                Self::label(ui, row, place, words, label);
+                response.clicked()
+            };
+            let mut chosen = None;
+            // A phone held sideways is not high enough for all of them.
+            theme::short_list(screen.height() - 110.0).show(ui, |ui| {
+                for (icon, label, choice) in choices {
+                    if row(ui, icon, label) {
+                        chosen = Some(choice);
+                    }
+                }
             });
-        settle_dialog(ctx, id, modal.response.rect.size());
-        let chosen = modal.inner.map(|i| choices.swap_remove(i).3);
-        match chosen {
+            chosen
+        });
+        match modal.inner {
             Some(Choice::Favorite) => self.toggle_favorite(&track),
             Some(Choice::Download) => self.download(track),
             Some(Choice::RemoveDownload) => self.remove_download(track.id),
@@ -2473,7 +2638,7 @@ impl EsoundApp {
             Some(Choice::RemoveFromPlaylist(id)) => {
                 self.lib.remove_from_playlist(id, track.id);
                 self.store.save(&self.lib);
-                self.notify("Removida da playlist.");
+                self.notify(|say| say.playlist_removed);
             }
             Some(Choice::PlayNext) => self.play_next(track),
             Some(Choice::Heard(heard)) => self.engine.set_heard(track.id, heard),
@@ -2506,32 +2671,22 @@ impl EsoundApp {
             let top = f32::from(insets(ctx).top) + 24.0;
             area = area.anchor(place, egui::vec2(0.0, top));
         }
-        let modal = egui::Modal::new(id)
-            .area(area)
-            .frame(
-                Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .corner_radius(18)
-                    .inner_margin(16),
-            )
-            .backdrop_color(BACKDROP)
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                let row = egui::Layout::left_to_right(egui::Align::Center);
-                let close = ui
-                    .allocate_ui_with_layout(egui::vec2(width, 40.0), row, |ui| {
-                        ui.label(RichText::new(title).font(theme::bold(18.0)));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            Self::icon_button(ui, icons::X, 40.0, theme::TEXT_DIM, "Fechar")
-                                .clicked()
-                        })
-                        .inner
+        let modal = modal(ctx, area, window(), |ui| {
+            ui.set_width(width);
+            let row = egui::Layout::left_to_right(egui::Align::Center);
+            let close = ui
+                .allocate_ui_with_layout(egui::vec2(width, 40.0), row, |ui| {
+                    Words::new(title, theme::bold(18.0), theme::TEXT).show(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        Self::icon_button(ui, icons::X, 40.0, theme::TEXT_DIM, say().close)
+                            .clicked()
                     })
-                    .inner;
-                contents(ui, width);
-                close
-            });
-        settle_dialog(ctx, id, modal.response.rect.size());
+                    .inner
+                })
+                .inner;
+            contents(ui, width);
+            close
+        });
         !modal.inner && !modal.should_close()
     }
 
@@ -2543,28 +2698,19 @@ impl EsoundApp {
         // An on-screen keyboard covers the lower half. The field to type in has
         // to stay above it, however many playlists there are.
         let place = egui::Align2::CENTER_TOP;
-        let open = Self::dialog(ctx, "Adicionar à playlist", place, |ui, width| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!("{}  ·  {}", track.title, track.artist))
-                        .size(14.0)
-                        .color(theme::TEXT_DIM),
-                )
-                .truncate(),
-            );
+        let open = Self::dialog(ctx, say().add_to_playlist, place, |ui, width| {
+            let song = [&*track.title, DOT, &track.artist].map(|part| (part, theme::TEXT_DIM));
+            Words::of(&song, theme::regular(14.0)).show_line(ui, true);
             ui.add_space(4.0);
             selected = self.new_playlist(ui);
             theme::short_list(ctx.viewport_rect().height() * 0.35).show(ui, |ui| {
-                for list in &self.lib.playlists {
-                    let label =
-                        RichText::new(format!("{}   {}", icons::PLAYLIST, list.name)).size(14.0);
-                    if ui
-                        .add_sized(
-                            [width, 42.0],
-                            egui::Button::new(label).truncate().fill(theme::BG_ELEV),
-                        )
-                        .clicked()
-                    {
+                let room = width - 2.0 * ui.spacing().button_padding.x;
+                for list in self.lib.playlists.iter() {
+                    let name = [icons::PLAYLIST, "   ", &list.name].map(|part| (part, theme::TEXT));
+                    let name = Words::of(&name, theme::regular(14.0)).within(room, 1);
+                    let name = name.lay_out(ctx);
+                    let size = egui::vec2(width, 42.0);
+                    if Self::text_button(ui, size, name, 10, theme::BG_ELEV).clicked() {
                         selected = Some(list.id);
                     }
                 }
@@ -2574,9 +2720,9 @@ impl EsoundApp {
             let added = self.lib.add_to_playlist(id, &track);
             self.store.save(&self.lib);
             self.notify(if added {
-                "Adicionada à playlist."
+                |say| say.playlist_added
             } else {
-                "Já está nessa playlist."
+                |say| say.playlist_known
             });
         } else if open {
             self.add_target = Some(track);
@@ -2601,55 +2747,40 @@ impl EsoundApp {
         }
         let mut confirmed = false;
         let place = egui::Align2::CENTER_CENTER;
-        let open = Self::dialog(ctx, "Túnel do YouTube", place, |ui, width| {
-            let text = |text: &str| {
-                egui::Label::new(RichText::new(text).size(14.0).color(theme::TEXT_DIM)).wrap()
+        let open = Self::dialog(ctx, say().tunnel, place, |ui, width| {
+            let text = |ui: &mut egui::Ui, text: &str| {
+                Words::new(text, theme::regular(14.0), theme::TEXT_DIM).show(ui);
             };
             if enabled {
-                ui.add(text(
-                    "Ativado. Quando o YouTube bloqueia a rede em uso, a busca e o \
-                         áudio passam pelo Cloudflare WARP.",
-                ));
+                text(ui, say().tunnel_is_on);
                 ui.add_space(4.0);
-                ui.add(text("Ao desativar, o registro deste aparelho é apagado."));
+                text(ui, say().tunnel_off_hint);
             } else {
-                ui.add(text(
-                    "O YouTube bloqueia algumas redes Wi-Fi. O túnel registra este \
-                         aparelho no Cloudflare WARP, gratuito e sem conta, e faz a busca e \
-                         o áudio passarem por ele quando a rede em uso está bloqueada.",
-                ));
+                text(ui, say().tunnel_about);
                 ui.add_space(4.0);
-                ui.add(text(
-                    "Só o que o app pede ao YouTube usa o túnel. A Cloudflare vê seu \
-                         endereço IP, mas não o que você busca ou ouve.",
-                ));
+                text(ui, say().tunnel_privacy);
                 ui.add_space(4.0);
-                ui.hyperlink_to(
-                    RichText::new("Ao ativar, você aceita os termos da Cloudflare")
-                        .size(14.0)
-                        .color(theme::ACCENT)
-                        .underline(),
-                    crate::tunnel::WARP_TERMS,
-                );
+                let terms = Words::new(say().tunnel_terms, theme::regular(14.0), theme::ACCENT);
+                let terms = terms.underlined().within(ui.available_width(), usize::MAX);
+                let link = ui.add(egui::Link::new(terms.lay_out(ctx)));
+                let new_tab = link.clicked_with_open_in_background();
+                if new_tab || link.clicked() {
+                    let url = crate::tunnel::WARP_TERMS.into();
+                    ctx.open_url(egui::OpenUrl { url, new_tab });
+                }
             }
             ui.add_space(8.0);
             let label = match (connecting, enabled) {
-                (true, _) => "Ativando…",
-                (false, true) => "Desativar",
-                (false, false) => "Ativar túnel",
+                (true, _) => say().tunnel_starting,
+                (false, true) => say().tunnel_stop,
+                (false, false) => say().tunnel_start,
             };
-            let button = egui::Button::new(
-                RichText::new(label)
-                    .font(theme::bold(15.0))
-                    .color(theme::BG),
-            )
-            .fill(theme::ACCENT);
-            confirmed = ui
-                .add_enabled_ui(!connecting && unread.is_none(), |ui| {
-                    ui.add_sized([width, 44.0], button)
-                })
-                .inner
-                .clicked();
+            let label = Words::new(label, theme::bold(15.0), theme::BG).lay_out(ctx);
+            let size = egui::vec2(width, 44.0);
+            let button = ui.add_enabled_ui(!connecting && unread.is_none(), |ui| {
+                Self::text_button(ui, size, label, 10, theme::ACCENT)
+            });
+            confirmed = button.inner.clicked();
         });
         if !confirmed {
             if !open && unread.is_none() {
@@ -2659,7 +2790,7 @@ impl EsoundApp {
             self.store.save(&self.lib);
             self.engine.disable_tunnel(profile);
             self.tunnel_dialog = TunnelDialog::Closed;
-            self.notify("Túnel desativado.");
+            self.notify(|say| say.tunnel_stopped);
         } else {
             self.tunnel_dialog = TunnelDialog::Connecting;
             self.engine.enable_tunnel();
@@ -2667,7 +2798,83 @@ impl EsoundApp {
     }
 }
 
+// --- the language ------------------------------------------------------
+
+impl EsoundApp {
+    /// Each one is called what those who speak it call it.
+    fn language_modal(&mut self, ctx: &egui::Context) {
+        if !self.choosing_language {
+            return;
+        }
+        let mut chosen = None;
+        let place = egui::Align2::CENTER_CENTER;
+        self.choosing_language = Self::dialog(ctx, say().language, place, |ui, width| {
+            let known = Language::ALL.map(Some);
+            theme::short_list(ctx.viewport_rect().height() - 160.0).show(ui, |ui| {
+                for language in [None].into_iter().chain(known) {
+                    let name = language.map_or(say().system_language, |one| one.texts().name);
+                    let (fill, color) = if self.lib.language == language {
+                        (theme::ACCENT, theme::BG)
+                    } else {
+                        (theme::BG_ELEV, theme::TEXT)
+                    };
+                    let name = Words::new(name, theme::regular(14.0), color).lay_out(ctx);
+                    let size = egui::vec2(width, 42.0);
+                    if Self::text_button(ui, size, name, 10, fill).clicked() {
+                        chosen = Some(language);
+                    }
+                }
+            });
+        });
+        if let Some(language) = chosen {
+            self.choosing_language = false;
+            self.lib.language = language;
+            self.store.save(&self.lib);
+            self.speak();
+        }
+    }
+
+    /// Follow what the listener chose, or else the system, whose language can
+    /// change while the app is out of sight.
+    fn speak(&mut self) {
+        if !language::speak(self.lib.language) {
+            return;
+        }
+        crate::media_session::follow_language();
+        self.to_continue.title = Text::new_static(say().go_on_listening);
+        // What comes from the services speaks it as well. Until that is here,
+        // or without a connection, the old answers stay.
+        for (part, shelf) in &mut self.home {
+            if let Ok(shelf) = shelf {
+                shelf.title = Text::new_static(part.title());
+            }
+            self.engine.load_home(*part);
+        }
+        if !self.submitted_query.is_empty() {
+            self.engine.search(self.submitted_query.clone());
+        }
+        self.reload_pages();
+    }
+}
+
 // --- helpers -----------------------------------------------------------
+
+/// What the listener can do about an update that failed.
+fn why_no_update(error: &anyhow::Error) -> Phrase {
+    use std::io::ErrorKind::{PermissionDenied, StorageFull};
+    // Of Android's `PackageInstaller`.
+    const BLOCKED: i32 = 2;
+    const STORAGE: i32 = 6;
+    let refused = error.downcast_ref().map(|Refused(why)| *why);
+    let file = error.downcast_ref().map(std::io::Error::kind);
+    match (refused, file) {
+        (Some(BLOCKED), _) => |say| say.update_blocked,
+        (Some(STORAGE), _) | (_, Some(StorageFull)) => |say| say.update_no_space,
+        (_, Some(PermissionDenied)) => |say| say.update_no_access,
+        _ if is_offline(error) => |say| say.update_offline,
+        _ => |say| say.update_failed,
+    }
+}
 
 /// Whether a request never got as far as the server.
 fn is_offline(error: &anyhow::Error) -> bool {
@@ -2675,19 +2882,6 @@ fn is_offline(error: &anyhow::Error) -> bool {
         .chain()
         .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
         .any(|e| e.is_connect() || e.is_timeout())
-}
-
-/// Explain a widget while the pointer rests on it. Most of the time nobody
-/// looks, and egui would still copy the text in every frame.
-fn with_tooltip<T: Into<egui::WidgetText>>(
-    widget: egui::Response,
-    text: impl FnOnce() -> T,
-) -> egui::Response {
-    if widget.hovered() || widget.is_tooltip_open() {
-        widget.on_hover_text(text())
-    } else {
-        widget
-    }
 }
 
 /// The next widget comes after this space, and not after the usual one. A `Ui`
@@ -2698,49 +2892,42 @@ fn gap(ui: &mut egui::Ui, space: f32) {
     ui.add_space(space - if is_row { usual.x } else { usual.y });
 }
 
-/// Text in one font and one colour, on the same height as in the labels and
-/// buttons of egui.
-fn plain(text: impl Into<String>, font: FontId, color: Color32) -> LayoutJob {
-    let mut format = TextFormat::simple(font, color);
-    format.valign = egui::Align::Center;
-    LayoutJob::simple_format(text.into(), format)
+/// The cover that was out of sight the longest, among those of a kind.
+fn oldest(
+    covers: &mut Covers,
+    is_one: impl Fn(&CoverState) -> bool,
+) -> Option<(&Text, &mut CoverState)> {
+    let covers = covers.iter_mut().filter(|(_, (state, _))| is_one(state));
+    let (url, (state, _)) = covers.min_by_key(|(_, (_, frame))| *frame)?;
+    Some((url, state))
 }
 
-/// As much of the text as fits.
-fn one_line(ui: &egui::Ui, mut text: LayoutJob, width: f32) -> Arc<egui::Galley> {
-    text.wrap = TextWrapping::truncate_at_width(width);
-    ui.painter().layout_job(text)
-}
-
-fn track_count(count: usize) -> String {
-    if count == 1 {
-        "1 música".into()
-    } else {
-        format!("{count} músicas")
-    }
-}
-
-/// Ask for artwork once, and return its texture and main colour if they are
-/// here.
+/// Ask for artwork once, and return it if it is here. `own` is the link for
+/// those who keep it.
 fn load_cover<'a>(
     covers: &'a mut Covers,
     engine: &Engine,
     this_frame: u64,
     url: &str,
-) -> Option<(&'a egui::TextureHandle, Color32)> {
+    own: impl Fn() -> Text,
+) -> Option<&'a mut Artwork> {
     if url.is_empty() {
         return None;
     }
     if !covers.contains_key(url) {
-        let url = Arc::from(url);
-        covers.insert(Arc::clone(&url), (CoverState::Loading, 0));
+        let url = own();
+        covers.insert(url.clone(), (CoverState::Loading, 0));
         engine.fetch_cover(url);
     }
     let (state, frame) = covers.get_mut(url)?;
     *frame = this_frame;
+    if let CoverState::Packed(file) = state {
+        engine.unpack_cover(own(), std::mem::take(file));
+        *state = CoverState::Loading;
+    }
     match state {
-        CoverState::Ready(artwork) => Some((&artwork.texture, artwork.tint)),
-        CoverState::Loading | CoverState::Failed => None,
+        CoverState::Ready(artwork) => Some(artwork),
+        _ => None,
     }
 }
 
@@ -2748,37 +2935,66 @@ fn load_cover<'a>(
 /// free of the place gets its main colour.
 fn paint_picture(
     ui: &egui::Ui,
-    artwork: Option<(&egui::TextureHandle, Color32)>,
+    artwork: Option<&mut Artwork>,
     mut place: Rect,
     mut radius: u8,
     fit: Fit,
 ) {
-    let Some((texture, tint)) = artwork else {
+    let Some(artwork) = artwork else {
         ui.painter().rect_filled(place, radius, theme::BG_ELEV);
-        ui.painter().text(
-            place.center(),
-            egui::Align2::CENTER_CENTER,
-            icons::MUSIC_NOTES,
-            egui::FontId::proportional((place.size().min_elem() * 0.35).max(14.0)),
-            theme::TEXT_FAINT,
-        );
+        let size = (place.size().min_elem() * 0.35).max(14.0);
+        let mark = Words::new(icons::MUSIC_NOTES, theme::regular(size), theme::TEXT_FAINT);
+        mark.paint(ui, place.center(), Align2::CENTER_CENTER);
         return;
     };
-    let size = texture.size_vec2();
+    let size = artwork.texture.resolution_vec2();
     let picture = size * fit.zoom(size, place.size());
     let free = ((place.size() - picture) / 2.0).max_elem();
     // Less than a pixel is only a matter of rounding.
     if free * ui.pixels_per_point() >= 1.0 {
-        ui.painter().rect_filled(place, radius, tint);
+        ui.painter().rect_filled(place, radius, artwork.tint);
         place = Rect::from_center_size(place.center(), picture);
         // Its corners stay within those of the place.
         radius = (f32::from(radius) - free).max(0.0) as u8;
     }
     let part = place.size() / (size * Fit::Fill.zoom(size, place.size()));
-    egui::Image::new((texture.id(), place.size()))
-        .uv(Rect::from_center_size(egui::pos2(0.5, 0.5), part))
-        .corner_radius(radius)
-        .paint_at(ui, place);
+    let part = Rect::from_center_size(egui::pos2(0.5, 0.5), part);
+    // Nearly always, it is the same as in the last frame.
+    if artwork.brush.uv != part {
+        artwork.brush = Arc::new(Brush {
+            uv: part,
+            ..*artwork.brush
+        });
+    }
+    paint_texture(ui, &artwork.brush, place, radius);
+}
+
+/// The icon of the app, and what paints it.
+fn load_icon(ctx: &egui::Context, icon: &egui::IconData) -> (egui::TextureHandle, Arc<Brush>) {
+    let size = [icon.width as usize, icon.height as usize];
+    let icon = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+    // Much smaller on the screen than in the file.
+    let smooth = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+    let texture = ctx.load_texture("", icon, smooth);
+    let brush = whole(&texture);
+    (texture, brush)
+}
+
+/// All of a picture.
+fn whole(texture: &egui::TextureHandle) -> Arc<Brush> {
+    Arc::new(Brush {
+        fill_texture_id: texture.id(),
+        uv: Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+    })
+}
+
+/// The image of egui makes such a brush in every frame.
+fn paint_texture(ui: &egui::Ui, brush: &Arc<Brush>, place: Rect, radius: u8) {
+    let place = place.round_to_pixels(ui.pixels_per_point());
+    ui.painter().add(RectShape {
+        brush: Some(Arc::clone(brush)),
+        ..RectShape::filled(place, radius, Color32::WHITE)
+    });
 }
 
 /// Android safe-area insets in **logical points**.
@@ -2834,31 +3050,87 @@ fn insets(_ctx: &egui::Context) -> egui::Margin {
     egui::Margin::ZERO
 }
 
-/// egui places a dialog by the size that it had when it was last drawn. If it
-/// has another one now, such as a menu with more entries, draw it again.
-fn settle_dialog(ctx: &egui::Context, id: egui::Id, size: Vec2) {
-    let last = ctx.data_mut(|data| {
-        let last = data.get_temp(id);
-        data.insert_temp(id, size);
-        last
-    });
-    if last != Some(size) {
+/// What a window in the middle of the screen looks like.
+fn window() -> Frame {
+    Frame::new()
+        .fill(theme::BG_PANEL)
+        .corner_radius(18)
+        .inner_margin(16)
+}
+
+/// Show a window above everything else.
+fn modal<R>(
+    ctx: &egui::Context,
+    area: egui::Area,
+    frame: Frame,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let id = area.layer().id;
+    let modal = egui::Modal::new(id).area(area).frame(frame);
+    let modal = modal.backdrop_color(BACKDROP);
+    let modal = modal.show(ctx, |ui| words::appearing(ui, contents));
+    // egui places it by the size that it had when it was last drawn. If it has
+    // another one now, such as a menu with more entries, draw it again.
+    let size = modal.response.rect.size();
+    if ctx.data(|data| data.get_temp(id)) != Some(size) {
+        ctx.data_mut(|data| data.insert_temp(id, size));
         ctx.request_discard("a dialog has another size");
         ctx.request_repaint();
     }
+    modal
 }
 
-// --- eframe entry point -----------------------------------------------
+// --- what the window calls --------------------------------------------
 
+#[cfg(not(any(windows, target_os = "android")))]
 impl eframe::App for EsoundApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.before(ctx, input);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.logic(ctx);
+        if self.has_let_go()
+            && let Some(gl) = frame.gl()
+        {
+            // SAFETY: the last frame was drawn with it on this thread.
+            unsafe { eframe::glow::HasContext::finish(&**gl) };
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+        self.ui(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.end();
+    }
+}
+
+impl EsoundApp {
+    /// egui is about to get the input.
+    pub(crate) fn before(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.letters.tell(input);
+        let window = input.viewport();
+        // A phone has none while the app is in the background.
+        let monitor = window.monitor_size.filter(|size| size.min_elem() > 0.0);
+        if let (Some(monitor), Some(scale)) = (monitor, window.native_pixels_per_point) {
+            let monitor = monitor * scale * ctx.zoom_factor();
+            self.pixels = monitor.x * monitor.y;
+        }
+    }
+
+    /// Whatever draws nothing. It comes before every frame, and goes on without
+    /// one while the window is hidden or minimized.
+    pub(crate) fn logic(&mut self, ctx: &egui::Context) {
         // Apply transport commands from the Android media session
         // (lock screen / notification buttons) first so the rest of
         // the frame sees the updated state.
         self.queue = self.engine.queue();
         self.drain_media_events();
-        self.handle_events(&ctx);
+        self.handle_events(ctx);
+        #[cfg(windows)]
+        self.follow_tray(ctx);
 
         if self.playing
             && !self.loading_audio
@@ -2869,8 +3141,8 @@ impl eframe::App for EsoundApp {
             self.playing = false;
             if player.stream_failed() {
                 self.resume_at = player.position();
-                self.playback_error = Some("Áudio interrompido");
-                self.notify("O áudio foi interrompido. Toque em reproduzir para tentar de novo.");
+                self.playback_error = Some(|say| say.interrupted);
+                self.notify(|say| say.interrupted_hint);
             }
         }
         if self.playing && self.player.as_ref().is_some_and(|p| !p.is_paused()) {
@@ -2881,16 +3153,137 @@ impl eframe::App for EsoundApp {
 
         // Keep the system media session in sync.
         self.sync_media_session(false);
+        #[cfg(windows)]
+        self.tell_tray();
 
-        self.draw(ui);
+        // A minimized window only gets this far, but it takes one more frame to
+        // let go of pictures.
+        let minimized = ctx.input(|i| i.viewport().visible()) == Some(false);
+        if minimized && !self.minimized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
+        self.minimized = minimized;
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    /// Whether pictures have gone that the graphics card still holds. Without
+    /// more frames, it does so until it is told to give them back. This is only
+    /// true once.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn has_let_go(&mut self) -> bool {
+        std::mem::take(&mut self.unfinished)
+    }
+
+    /// The graphics card has none of the pictures any more, as after an update of
+    /// its driver, or when the app comes back on a phone.
+    #[cfg(any(windows, target_os = "android"))]
+    pub(crate) fn start_afresh(&mut self, ctx: &egui::Context) {
+        (self.icon_texture, self.icon) = load_icon(ctx, &theme::icon());
+        self.put_away(ctx);
+    }
+
+    pub(crate) fn ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        // There can be frames that nobody sees. The one that closes the
+        // window is still on the screen.
+        if self.hidden && !ctx.input(|i| i.viewport().close_requested()) {
+            if self.letters.shrink() {
+                self.letters.start_over(&ctx);
+            }
+            self.put_away(&ctx);
+            return;
+        }
+        self.take_out(&ctx);
+        self.letters.begin(&ctx);
+        self.draw(ui);
+        self.letters.end(&ctx);
+        #[cfg(windows)]
+        self.tell_tray();
+        if ctx.will_discard() {
+            return;
+        }
+        // The last frame looks like any other. When the app comes back, all of
+        // it is still there.
+        if self.minimized {
+            self.put_away(&ctx);
+        }
+    }
+
+    pub(crate) fn end(&mut self) {
         self.engine.shared().keep_place();
     }
 }
 
 impl EsoundApp {
+    /// With an icon next to the clock, closing the window only hides it.
+    #[cfg(windows)]
+    pub(crate) fn with_tray(mut self, calls: Calls, ctx: &egui::Context) -> Self {
+        self.tray = Tray::new(calls, ctx.clone())
+            .inspect_err(|e| log::warn!("notification area: {e:#}"))
+            .ok();
+        self
+    }
+
+    /// Do what the listener wants from the icon, or from closing the window.
+    #[cfg(windows)]
+    fn follow_tray(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand::{CancelClose, Focus, Minimized, Visible};
+        while let Some(order) = self.tray.as_ref().and_then(Tray::poll) {
+            match order {
+                Order::Show => {
+                    // The window opens after this frame, with all that is new.
+                    if std::mem::take(&mut self.hidden) {
+                        self.catch_up();
+                    }
+                    for command in [Visible(true), Minimized(false), Focus] {
+                        ctx.send_viewport_cmd(command);
+                    }
+                }
+                Order::PlayOrPause => self.toggle_playback(),
+                Order::Next => _ = self.next_track(),
+                Order::Previous => _ = self.prev_track(),
+                Order::Quit => self.quit(ctx),
+            }
+        }
+        let close = ctx.input(|i| i.viewport().close_requested());
+        if close && self.tray.as_ref().is_some_and(Tray::is_there) {
+            self.hidden = true;
+            ctx.send_viewport_cmd(CancelClose);
+            ctx.send_viewport_cmd(Visible(false));
+        }
+    }
+
+    /// The window may have been closed for days. Whoever opens it wants to see
+    /// what is new, as after a start.
+    #[cfg(windows)]
+    fn catch_up(&mut self) {
+        for part in HomePart::ALL {
+            self.engine.load_home(part);
+        }
+        if let UpdateState::Idle = self.update {
+            self.update = UpdateState::Checking;
+            self.engine.check_update();
+        }
+    }
+
+    #[cfg(windows)]
+    fn tell_tray(&self) {
+        if let Some(tray) = &self.tray {
+            let paused = self.player.as_ref().is_none_or(|p| p.is_paused());
+            let playing = self.playing && !paused;
+            tray.tell(self.displayed_track(), playing, !self.loading_audio);
+        }
+    }
+
+    /// End the app, and not only hide its window.
+    #[cfg(not(target_os = "android"))]
+    fn quit(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            self.tray = None;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     /// Android's back button closes the keyboard without a word to the app, and
     /// the field would go on looking as if somebody typed in it.
     fn follow_keyboard(&mut self, ctx: &egui::Context, open: bool) {
@@ -2916,6 +3309,7 @@ impl EsoundApp {
     fn draw(&mut self, ui: &mut egui::Ui) {
         self.frame += 1;
         let ctx = ui.ctx().clone();
+        words::begin(&ctx);
         // Two layouts, one decision: anything narrower than 640 logical
         // points goes mobile. That covers every phone portrait and leaves
         // tablets + desktop on the sidebar layout.
@@ -2948,6 +3342,7 @@ impl EsoundApp {
         self.track_menu(&ctx, !wide);
         self.add_to_playlist_modal(&ctx);
         self.tunnel_modal(&ctx);
+        self.language_modal(&ctx);
         self.toast(&ctx, wide, playback.is_some());
     }
 
@@ -2996,10 +3391,12 @@ impl EsoundApp {
 
     /// One line about what just happened. Taps go through to what is below.
     fn toast(&mut self, ctx: &egui::Context, wide: bool, playing: bool) {
-        let Some((text, until)) = &self.notice else {
+        let Some((text, until)) = &mut self.notice else {
             return;
         };
-        let Some(rest) = until.checked_duration_since(Instant::now()) else {
+        let (text, now) = (text(say()), Instant::now());
+        let until = until.get_or_insert(now + Duration::from_secs(4));
+        let Some(rest) = until.checked_duration_since(now) else {
             self.notice = None;
             return;
         };
@@ -3007,12 +3404,9 @@ impl EsoundApp {
         let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("toast"));
         let painter = ctx.layer_painter(layer);
         let screen = ctx.viewport_rect() - insets(ctx);
-        let text = painter.layout(
-            text.to_string(),
-            egui::FontId::proportional(14.0),
-            theme::BG,
-            (screen.width() - 64.0).min(420.0),
-        );
+        let width = (screen.width() - 64.0).min(420.0);
+        let text = Words::new(text, theme::regular(14.0), theme::BG).low();
+        let text = text.within(width, usize::MAX).lay_out(ctx);
         let size = text.size() + egui::vec2(32.0, 20.0);
         let top = if self.now_playing.is_open() {
             screen.top() + 56.0
@@ -3027,7 +3421,7 @@ impl EsoundApp {
         };
         let rect = Rect::from_min_size(egui::pos2(screen.center().x - size.x / 2.0, top), size);
         painter.rect_filled(rect, 10, theme::TEXT);
-        painter.galley(rect.min + egui::vec2(16.0, 10.0), text, theme::BG);
+        words::draw(&painter, rect.min + egui::vec2(16.0, 10.0), text);
     }
 
     fn render_mobile(&mut self, ui: &mut egui::Ui, playback: Option<&Playback>) -> Option<Action> {

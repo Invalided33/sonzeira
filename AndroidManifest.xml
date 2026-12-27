@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the app is to Android. scripts/build-android.sh puts the versions of
+     Cargo.toml in the place of their names.
+
+     The package keeps the app's first name. Android tells apps apart by it, so
+     with another one an update would install as a second, empty app. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.esound.rs"
+    android:versionCode="${versionCode}"
+    android:versionName="${versionName}">
+
+    <uses-sdk
+        android:minSdkVersion="${minSdkVersion}"
+        android:targetSdkVersion="${targetSdkVersion}" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Required on Android 13+ (API 33) to post notifications. The system
+         automatically prompts the user on first notify() call; if denied, the
+         lock-screen MediaSession still works but the shade notification is
+         silently dropped. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Required to run PlaybackService as a foreground service on Android 9+
+         (and specifically typed mediaPlayback on Android 14+). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+
+    <!-- For the button that updates the app. The second one spares the user the
+         system's question from Android 12 on. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+
+    <!-- The app draws its window itself (src/window/opengl.rs). Android would
+         load its own renderer all the same. It would never draw anything, but
+         keep the driver of the card in memory after the app has left it. -->
+    <application
+        android:hardwareAccelerated="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Sonzeira"
+        android:theme="@style/App">
+
+        <!-- There can only be one. Otherwise, the icon opens a second one if
+             another app has opened the first by nothing but its name, and then
+             both end.
+
+             Android starts the activity again after a change that is not listed
+             here, such as the switch to dark mode in the evening, or the new
+             colours that come with another wallpaper. The app and the music
+             would end with the old one. The app draws everything itself, so it
+             takes care of them all. -->
+        <activity
+            android:name=".EsoundActivity"
+            android:configChanges="@integer/all_changes"
+            android:exported="true"
+            android:launchMode="singleTask">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="esound_rs" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Keeps the music playing in the background. Its only job is to call
+             startForeground with the notification that Rust built. -->
+        <service
+            android:name=".PlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <!-- Brings the user back after an update. -->
+        <receiver
+            android:name=".UpdateReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

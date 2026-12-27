@@ -12,16 +12,20 @@
 //! its normal connection. TLS stays end to end between reqwest and the site:
 //! neither the loopback hop nor the tunnel provider can read the traffic.
 
+use crate::answer::{Answer, At};
+use crate::http::Names;
+use crate::models::Text;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::socket::{Socket, dns, tcp};
 use smoltcp::wire::{DnsQueryType, HardwareAddress, IpAddress, IpCidr};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -48,7 +52,7 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(6);
 const DNS_TTL: Duration = Duration::from_secs(300);
 
 /// Everything needed to reach one WireGuard peer.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     private_key: String,
     peer_key: String,
@@ -84,46 +88,92 @@ fn decode_key(text: &str) -> Result<[u8; 32]> {
 
 /// 32 bytes from the operating system.
 fn random_secret() -> [u8; 32] {
-    StaticSecret::random_from_rng(rand_core::OsRng).to_bytes()
+    let mut secret = [0; 32];
+    let filled = SystemRandom::new().fill(&mut secret);
+    filled.expect("the system has random numbers");
+    secret
 }
 
 // ---- Virtual network interface --------------------------------------------
 
+/// Packets one behind another, each written once and right where it is read.
+/// The next burst reuses the memory.
 #[derive(Default)]
-struct Packets {
-    rx: VecDeque<Vec<u8>>,
-    tx: Vec<Vec<u8>>,
+struct Burst {
+    /// As long as the largest burst so far.
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
 }
 
-struct Rx(Vec<u8>);
-struct Tx<'a>(&'a mut Vec<Vec<u8>>);
+impl Burst {
+    fn end(&self) -> usize {
+        self.ends.last().copied().unwrap_or(0)
+    }
 
-impl phy::RxToken for Rx {
+    /// For another packet, which takes at most `len` bytes.
+    fn room(&mut self, len: usize) -> &mut [u8] {
+        let start = self.end();
+        if self.bytes.len() < start + len {
+            self.bytes.resize(start + len, 0);
+        }
+        &mut self.bytes[start..start + len]
+    }
+
+    /// The packet took this much of its room.
+    fn keep(&mut self, len: usize) {
+        self.ends.push(self.end() + len);
+    }
+
+    fn get(&self, index: usize) -> Option<&[u8]> {
+        let end = *self.ends.get(index)?;
+        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
+        Some(&self.bytes[start..end])
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.ends.len()).filter_map(|index| self.get(index))
+    }
+}
+
+/// What the driver of the link brings to the stack, and gets from it.
+#[derive(Default)]
+struct Packets {
+    rx: Burst,
+    /// How many of them the stack has seen.
+    seen: usize,
+    tx: Burst,
+}
+
+struct Rx<'a>(&'a [u8]);
+struct Tx<'a>(&'a mut Burst);
+
+impl phy::RxToken for Rx<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
+        f(self.0)
     }
 }
 
 impl phy::TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut packet = vec![0; len];
-        let result = f(&mut packet);
-        self.0.push(packet);
+        let result = f(self.0.room(len));
+        self.0.keep(len);
         result
     }
 }
 
 impl phy::Device for Packets {
-    type RxToken<'a> = Rx;
+    type RxToken<'a> = Rx<'a>;
     type TxToken<'a> = Tx<'a>;
 
-    fn receive(&mut self, _: smoltcp::time::Instant) -> Option<(Rx, Tx<'_>)> {
-        Some((Rx(self.rx.pop_front()?), Tx(&mut self.tx)))
+    fn receive(&mut self, _: smoltcp::time::Instant) -> Option<(Rx<'_>, Tx<'_>)> {
+        let packet = self.rx.get(self.seen)?;
+        self.seen += 1;
+        Some((Rx(packet), Tx(&mut self.tx)))
     }
 
     fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<Tx<'_>> {
         // Leave a burst for the next pass instead of queueing without bound.
-        (self.tx.len() < 256).then_some(Tx(&mut self.tx))
+        (self.tx.ends.len() < 256).then_some(Tx(&mut self.tx))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -137,9 +187,8 @@ impl phy::Device for Packets {
 struct Stack {
     iface: Interface,
     sockets: SocketSet<'static>,
-    packets: Packets,
     dns: SocketHandle,
-    names: HashMap<String, (IpAddress, Instant)>,
+    names: HashMap<Text, (IpAddress, Instant)>,
     /// DNS queries without an answer.
     queries: usize,
     /// Aborted sockets still owe the server a RST before removal.
@@ -148,15 +197,19 @@ struct Stack {
 }
 
 impl Stack {
-    /// Returns the outgoing packets and how long the stack may sleep.
-    fn poll(&mut self) -> (Vec<Vec<u8>>, Option<Duration>) {
+    /// Take the packets that arrived and leave those that go out. Returns how
+    /// long the stack may sleep.
+    fn poll(&mut self, packets: &mut Packets) -> Option<Duration> {
         let now = smoltcp::time::Instant::now();
-        self.iface.poll(now, &mut self.packets, &mut self.sockets);
+        packets.tx.ends.clear();
+        self.iface.poll(now, packets, &mut self.sockets);
+        packets.rx.ends.clear();
+        packets.seen = 0;
         for handle in self.closing.drain(..) {
             self.sockets.remove(handle);
         }
         let delay = self.iface.poll_delay(now, &self.sockets);
-        (std::mem::take(&mut self.packets.tx), delay.map(Into::into))
+        delay.map(Into::into)
     }
 
     fn idle(&self) -> bool {
@@ -213,10 +266,11 @@ struct Net {
 impl Net {
     fn new(addresses: &[IpAddr]) -> Self {
         let seed = random_secret();
-        let mut packets = Packets::default();
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = u64::from_le_bytes(seed[..8].try_into().unwrap());
-        let mut iface = Interface::new(config, &mut packets, smoltcp::time::Instant::now());
+        let now = smoltcp::time::Instant::now();
+        // It only asks what kind of packets there are.
+        let mut iface = Interface::new(config, &mut Packets::default(), now);
         iface.update_ip_addrs(|list| {
             for address in addresses {
                 let bits = if address.is_ipv4() { 32 } else { 128 };
@@ -234,7 +288,6 @@ impl Net {
             stack: Mutex::new(Stack {
                 iface,
                 sockets,
-                packets,
                 dns,
                 names: HashMap::new(),
                 queries: 0,
@@ -266,11 +319,14 @@ impl Net {
                 .await?
                 .with_context(|| format!("no address for {host}"))?,
         };
-        self.stack
-            .lock()
-            .unwrap()
-            .names
-            .insert(host.to_owned(), (address, Instant::now()));
+        let known = (address, Instant::now());
+        let names = &mut self.stack.lock().unwrap().names;
+        match names.get_mut(host) {
+            Some(expired) => *expired = known,
+            None => {
+                names.insert(host.into(), known);
+            }
+        }
         Ok(address)
     }
 
@@ -449,9 +505,9 @@ struct Link {
     wg: Tunn,
     /// `None` when the network under it went away.
     udp: Option<UdpSocket>,
-    endpoints: Vec<SocketAddr>,
+    profile: Arc<Profile>,
+    /// Which of its endpoints, counted on after the last one.
     current: usize,
-    reserved: [u8; 3],
     out: Vec<u8>,
     /// Since when the peer owes an answer.
     waiting: Option<Instant>,
@@ -477,7 +533,7 @@ async fn receive(udp: &Option<UdpSocket>, buf: &mut [u8]) -> io::Result<usize> {
 
 impl Link {
     /// Complete a handshake before reporting the tunnel as usable.
-    async fn dial(profile: &Profile) -> Result<Self> {
+    async fn dial(profile: Arc<Profile>) -> Result<Self> {
         let wg = Tunn::new(
             StaticSecret::from(decode_key(&profile.private_key)?),
             PublicKey::from(decode_key(&profile.peer_key)?),
@@ -490,14 +546,13 @@ impl Link {
         let mut link = Self {
             wg,
             udp: Some(open_socket(first).await?),
-            endpoints: profile.endpoints.clone(),
+            profile,
             current: 0,
-            reserved: profile.reserved,
             out: vec![0; 65536],
             waiting: None,
         };
         let mut buf = vec![0; 2048];
-        for attempt in 0..link.endpoints.len().max(3) {
+        for attempt in 0..link.profile.endpoints.len().max(3) {
             if attempt > 0 {
                 link.redial().await;
             } else {
@@ -509,7 +564,8 @@ impl Link {
                         // An ICMP refusal. Keep the pace of a silent endpoint.
                         return std::future::pending().await;
                     };
-                    link.receive(&mut buf[..n]).await;
+                    // Nobody has asked for a packet yet.
+                    link.receive(&mut buf[..n], &mut Burst::default()).await;
                 }
             };
             if timeout(Duration::from_millis(1500), answer).await.is_ok() {
@@ -521,7 +577,8 @@ impl Link {
     }
 
     fn endpoint(&self) -> SocketAddr {
-        self.endpoints[self.current % self.endpoints.len()]
+        let endpoints = &self.profile.endpoints;
+        endpoints[self.current % endpoints.len()]
     }
 
     async fn transmit(udp: &Option<UdpSocket>, reserved: [u8; 3], packet: &mut [u8]) {
@@ -536,7 +593,7 @@ impl Link {
         if let TunnResult::WriteToNetwork(packet) =
             self.wg.format_handshake_initiation(&mut self.out, true)
         {
-            Self::transmit(&self.udp, self.reserved, packet).await;
+            Self::transmit(&self.udp, self.profile.reserved, packet).await;
         }
     }
 
@@ -556,52 +613,56 @@ impl Link {
 
     async fn send(&mut self, packet: &[u8]) {
         if let TunnResult::WriteToNetwork(data) = self.wg.encapsulate(packet, &mut self.out) {
-            Self::transmit(&self.udp, self.reserved, data).await;
+            Self::transmit(&self.udp, self.profile.reserved, data).await;
         }
     }
 
     async fn tick(&mut self) {
         if let TunnResult::WriteToNetwork(packet) = self.wg.update_timers(&mut self.out) {
-            Self::transmit(&self.udp, self.reserved, packet).await;
+            Self::transmit(&self.udp, self.profile.reserved, packet).await;
         }
     }
 
-    /// Decrypt one datagram. Returns the IP packet it carried, if any.
-    async fn receive(&mut self, datagram: &mut [u8]) -> Option<Vec<u8>> {
+    /// Decrypt one datagram to where the stack reads the IP packet it carries,
+    /// if any.
+    async fn receive(&mut self, datagram: &mut [u8], arrived: &mut Burst) {
         if datagram.len() < 4 {
-            return None;
+            return;
         }
         datagram[1..4].fill(0);
-        match self.wg.decapsulate(None, datagram, &mut self.out) {
+        // Every answer is shorter than the message that it is for.
+        let room = arrived.room(datagram.len());
+        match self.wg.decapsulate(None, datagram, room) {
             TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
                 self.waiting = None;
-                return Some(packet.to_vec());
+                let len = packet.len();
+                arrived.keep(len);
             }
             TunnResult::WriteToNetwork(packet) => {
                 self.waiting = None;
-                Self::transmit(&self.udp, self.reserved, packet).await;
+                Self::transmit(&self.udp, self.profile.reserved, packet).await;
                 // Packets queued while the handshake was in progress.
                 while let TunnResult::WriteToNetwork(packet) =
                     self.wg.decapsulate(None, &[], &mut self.out)
                 {
-                    Self::transmit(&self.udp, self.reserved, packet).await;
+                    Self::transmit(&self.udp, self.profile.reserved, packet).await;
                 }
             }
             TunnResult::Done => self.waiting = None,
             TunnResult::Err(e) => log::debug!("WireGuard: {e:?}"),
         }
-        None
     }
 
     /// Move packets between the virtual interface and the peer.
     async fn drive(mut self, net: Arc<Net>) {
         let mut buf = vec![0; 65536];
+        let mut packets = Packets::default();
         let mut dialed = Instant::now();
         loop {
-            let (packets, delay, idle, expects_answer) = {
+            let (delay, idle, expects_answer) = {
                 let mut stack = net.stack.lock().unwrap();
-                let (packets, delay) = stack.poll();
-                (packets, delay, stack.idle(), stack.expects_answer())
+                let delay = stack.poll(&mut packets);
+                (delay, stack.idle(), stack.expects_answer())
             };
             let silent = self.waiting.is_some_and(|t| t.elapsed() > REDIAL_AFTER);
             if silent {
@@ -615,12 +676,12 @@ impl Link {
                 dialed = Instant::now();
                 self.redial().await;
             }
-            for packet in &packets {
+            for packet in packets.tx.iter() {
                 self.send(packet).await;
             }
             if !expects_answer {
                 self.waiting = None;
-            } else if !packets.is_empty() {
+            } else if !packets.tx.ends.is_empty() {
                 self.waiting.get_or_insert_with(Instant::now);
             }
             // Do not wake the phone's CPU while nothing is open.
@@ -634,9 +695,7 @@ impl Link {
                     Ok(mut n) => {
                         // Drain a burst before polling TCP once for all of it.
                         for _ in 0..64 {
-                            if let Some(packet) = self.receive(&mut buf[..n]).await {
-                                net.stack.lock().unwrap().packets.rx.push_back(packet);
-                            }
+                            self.receive(&mut buf[..n], &mut packets.rx).await;
                             match self.udp.as_ref().map(|udp| udp.try_recv(&mut buf)) {
                                 Some(Ok(next)) => n = next,
                                 _ => break,
@@ -660,11 +719,12 @@ impl Link {
 
 // ---- Loopback proxy --------------------------------------------------------
 
+/// The client says nothing else before it has an answer.
 async fn read_request(local: &mut TcpStream) -> Result<String> {
     let mut request = Vec::with_capacity(512);
     while !request.ends_with(b"\r\n\r\n") {
         ensure!(request.len() < 8192, "oversized request");
-        request.push(local.read_u8().await?);
+        ensure!(local.read_buf(&mut request).await? > 0, "half a request");
     }
     Ok(String::from_utf8(request)?)
 }
@@ -724,8 +784,8 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
-    pub async fn open(profile: &Profile) -> Result<Self> {
-        let link = Link::dial(profile).await?;
+    pub async fn open(profile: &Arc<Profile>) -> Result<Self> {
+        let link = Link::dial(Arc::clone(profile)).await?;
         log::info!("WireGuard tunnel up through {}", link.endpoint());
         let net = Arc::new(Net::new(&profile.addresses));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -808,26 +868,30 @@ const WARP_API: &str = "https://api.cloudflareclient.com/v0a5641/reg";
 pub async fn register_warp(http: &reqwest::Client) -> Result<Profile> {
     let secret = StaticSecret::from(random_secret());
     let public = BASE64.encode(PublicKey::from(&secret).as_bytes());
-    let response: serde_json::Value = http
+    let device = [
+        ("key", &*public),
+        ("key_type", "curve25519"),
+        ("tunnel_type", "wireguard"),
+        ("install_id", ""),
+        ("fcm_token", ""),
+        ("serial_number", ""),
+        ("model", std::env::consts::OS),
+        ("locale", "en_US"),
+        ("tos", &rfc3339(std::time::SystemTime::now())),
+    ];
+    let response = http
         .post(WARP_API)
         .timeout(Duration::from_secs(15))
         // They only need to know that it is some WireGuard device.
         .header(reqwest::header::USER_AGENT, "wireguard")
-        .json(&serde_json::json!({
-            "key": public, "key_type": "curve25519", "tunnel_type": "wireguard",
-            "install_id": "", "fcm_token": "", "serial_number": "",
-            "model": std::env::consts::OS, "locale": "en_US",
-            "tos": rfc3339(std::time::SystemTime::now()),
-        }))
+        .json(&Names(&device))
         .send()
         .await
         .context("register WARP device")?
         .error_for_status()
-        .context("WARP registration refused")?
-        .json()
-        .await
-        .context("decode WARP registration")?;
-    parse_warp(&response, BASE64.encode(secret.to_bytes()))
+        .context("WARP registration refused")?;
+    let answer = Answer::read(response.bytes().await?).context("decode WARP registration")?;
+    parse_warp(&answer, BASE64.encode(secret.to_bytes()))
 }
 
 /// Remove the device that [`register_warp`] created.
@@ -845,46 +909,38 @@ pub async fn unregister_warp(http: &reqwest::Client, profile: &Profile) -> Resul
     Ok(())
 }
 
-fn parse_warp(response: &serde_json::Value, private_key: String) -> Result<Profile> {
-    let text = |path: &str| response.pointer(path).and_then(serde_json::Value::as_str);
-    let ports = response
-        .pointer("/config/peers/0/endpoint/ports")
-        .and_then(serde_json::Value::as_array)
-        .map(|ports| {
-            ports
-                .iter()
-                .filter_map(|p| p.as_u64()?.try_into().ok())
-                .collect()
-        })
-        .filter(|ports: &Vec<u16>| !ports.is_empty())
-        .unwrap_or_else(|| vec![2408, 500, 1701, 4500]);
-    let host: IpAddr = text("/config/peers/0/endpoint/v4")
+fn parse_warp(answer: &Answer, private_key: String) -> Result<Profile> {
+    let answer = answer.root();
+    let text = |path| answer.at(path).and_then(At::text);
+    let host: IpAddr = text("config/peers/0/endpoint/v4")
         .and_then(|v| v.rsplit_once(':').map_or(v, |(ip, _)| ip).parse().ok())
         .context("WARP reply without endpoint")?;
-    let addresses = ["v4", "v6"]
-        .iter()
-        .filter_map(|family| {
-            text(&format!("/config/interface/addresses/{family}"))?
-                .split('/')
-                .next()?
-                .parse()
-                .ok()
-        })
-        .collect::<Vec<IpAddr>>();
+    let ports = answer.list("config/peers/0/endpoint/ports").iter();
+    let ports = ports.filter_map(|port| port.number()?.try_into().ok());
+    let mut endpoints: Vec<_> = ports.map(|port| (host, port).into()).collect();
+    if endpoints.is_empty() {
+        endpoints.extend([2408, 500, 1701, 4500].map(|port| SocketAddr::from((host, port))));
+    }
+    let addresses = [
+        "config/interface/addresses/v4",
+        "config/interface/addresses/v6",
+    ];
+    let addresses = addresses.iter().filter_map(|path| {
+        let address = text(path)?.split('/').next()?;
+        address.parse().ok()
+    });
+    let addresses: Vec<IpAddr> = addresses.collect();
     ensure!(!addresses.is_empty(), "WARP reply without addresses");
-    let owned = |path| text(path).unwrap_or_default().to_owned();
+    let peer_key = text("config/peers/0/public_key").context("WARP reply without key")?;
+    let reserved = text("config/client_id").and_then(|id| BASE64.decode(id).ok()?.try_into().ok());
     Ok(Profile {
         private_key,
-        peer_key: text("/config/peers/0/public_key")
-            .context("WARP reply without key")?
-            .to_owned(),
+        peer_key: peer_key.into(),
         addresses,
-        endpoints: ports.into_iter().map(|port| (host, port).into()).collect(),
-        reserved: text("/config/client_id")
-            .and_then(|id| BASE64.decode(id).ok()?.try_into().ok())
-            .unwrap_or_default(),
-        device: owned("/id"),
-        token: owned("/token"),
+        endpoints,
+        reserved: reserved.unwrap_or_default(),
+        device: text("id").unwrap_or_default().into(),
+        token: text("token").unwrap_or_default().into(),
     })
 }
 
@@ -931,7 +987,7 @@ mod tests {
                 "interface": {"addresses": {"v4": "172.16.0.2", "v6": "2606:4700:110::2/128"}}
             }
         });
-        let profile = parse_warp(&reply, "private".into()).unwrap();
+        let profile = parse_warp(&reply.into(), "private".into()).unwrap();
         assert_eq!(profile.reserved, [1, 2, 3]);
         assert_eq!(
             profile.endpoints,
@@ -946,7 +1002,8 @@ mod tests {
         assert!(serde_json::from_str::<Profile>(&stored).unwrap() == profile);
         let logged = format!("{profile:?}");
         assert!(!logged.contains("private") && !logged.contains("secret"));
-        assert!(parse_warp(&serde_json::json!({"success": false}), String::new()).is_err());
+        let refused = serde_json::json!({"success": false}).into();
+        assert!(parse_warp(&refused, String::new()).is_err());
     }
 
     #[test]
@@ -985,30 +1042,37 @@ mod tests {
         let keys = [random_secret(), random_secret()].map(StaticSecret::from);
         let public = [PublicKey::from(&keys[0]), PublicKey::from(&keys[1])];
         let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let profile = Profile {
-            private_key: BASE64.encode(keys[0].to_bytes()),
-            peer_key: BASE64.encode(public[1].as_bytes()),
-            addresses: vec!["10.0.0.2".parse().unwrap()],
-            endpoints: vec![server.local_addr().unwrap()],
-            reserved: [1, 2, 3],
-            device: String::new(),
-            token: String::new(),
+        let peer = |own: &StaticSecret, other: &PublicKey, endpoint, reserved| {
+            Arc::new(Profile {
+                private_key: BASE64.encode(own.to_bytes()),
+                peer_key: BASE64.encode(other.as_bytes()),
+                addresses: vec!["10.0.0.2".parse().unwrap()],
+                endpoints: vec![endpoint],
+                reserved,
+                device: String::new(),
+                token: String::new(),
+            })
         };
+        let profile = peer(
+            &keys[0],
+            &public[1],
+            server.local_addr().unwrap(),
+            [1, 2, 3],
+        );
         let far = tokio::spawn(async move {
             let mut buf = vec![0; 2048];
             let (len, client) = server.recv_from(&mut buf).await.unwrap();
             assert_eq!(buf[1..4], [1, 2, 3]);
             server.connect(client).await.unwrap();
             let mut link = Link {
+                profile: peer(&keys[1], &public[0], client, [0; 3]),
                 wg: Tunn::new(keys[1].clone(), public[0], None, None, 1, None),
                 udp: Some(server),
-                endpoints: vec![client],
                 current: 0,
-                reserved: [0; 3],
                 out: vec![0; 65536],
                 waiting: None,
             };
-            link.receive(&mut buf[..len]).await;
+            link.receive(&mut buf[..len], &mut Burst::default()).await;
             let net = Arc::new(Net::new(&["10.0.0.1".parse().unwrap()]));
             let handle = {
                 let mut socket = tcp::Socket::new(

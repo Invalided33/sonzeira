@@ -5,33 +5,35 @@
 use crate::audio::file_duration;
 use crate::cover::Cover;
 use crate::deezer::Deezer;
+use crate::language::say;
 use crate::lyrics::{self, Lyrics};
 use crate::models::*;
 use crate::player::PlayerRemote;
 use crate::queue::{Found, QueueSnapshot, Request};
 use crate::search;
 use crate::source::{GrowingBuffer, YouTubeSource};
-use crate::storage::{Begun, Downloads, Places};
+use crate::storage::{Begun, Downloads, Heard, Places};
 use crate::tunnel::{self, Profile};
 use crate::updater::{self, Update};
 use anyhow::Context;
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 
 /// A result produced by a background task, consumed by the UI.
 pub enum Event {
     /// A shelf of the start page, or `None` if it failed.
     Home(HomePart, Option<Shelf>),
     /// `None` without a connection.
-    Search(String, Option<SearchResults>),
+    Search(Text, Option<SearchResults>),
     /// The page that was opened under this number.
     Page(u64, anyhow::Result<Box<Page>>),
     /// How a list goes on that ended like this, or `None` if it failed.
     More(Rest, Option<(Vec<Item>, Option<Rest>)>),
-    Cover(Arc<str>, Option<Cover>),
+    Cover(Text, Option<Cover>),
     /// `None` when the lyrics service does not know the track.
     Lyrics(u64, anyhow::Result<Option<Lyrics>>),
     /// The player has the track already. The UI only mirrors metadata.
@@ -40,16 +42,16 @@ pub enum Event {
     PlaybackFailed(anyhow::Error),
     /// The new version, if there is one.
     UpdateChecked(anyhow::Result<Option<Update>>),
-    /// The share of the new version that has arrived.
-    UpdateProgress(f32),
-    /// The user cancelled, or it failed.
-    UpdateStopped(anyhow::Result<()>),
+    /// How much of the new version has arrived, in percent.
+    UpdateProgress(u8),
+    /// Whether the new version is in place, or else the user cancelled.
+    UpdateEnded(anyhow::Result<bool>),
     /// A track is on this device now, and knows its file.
     Downloaded(Arc<SavedTrack>),
     /// `None` when the audio was available but could not be saved.
     DownloadFailed(u64, Option<anyhow::Error>),
     /// The new tunnel is in use. Keep the profile for the next start.
-    TunnelReady(Profile),
+    TunnelReady(Arc<Profile>),
     TunnelFailed,
 }
 
@@ -67,9 +69,9 @@ impl HomePart {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Releases => "Lançamentos",
-            Self::Shows => "Podcasts",
-            Self::Chart => "Em alta",
+            Self::Releases => say().releases,
+            Self::Shows => say().podcasts,
+            Self::Chart => say().trending,
         }
     }
 }
@@ -139,7 +141,9 @@ impl PendingPlayback {
 /// All of them hold the same one, so none needs a copy of what is in it, and
 /// all of it goes on while the UI sleeps.
 pub struct Shared {
-    rt: tokio::runtime::Handle,
+    rt: Handle,
+    /// One turn for each. More work at a time would not end any sooner.
+    processors: Semaphore,
     http: reqwest::Client,
     dz: Deezer,
     /// InnerTube-backed audio resolver.
@@ -166,6 +170,37 @@ impl Shared {
         }
         let _ = self.tx.send(event);
         self.ctx.request_repaint();
+    }
+
+    /// Where the new version is, once it is here.
+    async fn fetch_update(&self, update: &Update, dir: &Path) -> anyhow::Result<PathBuf> {
+        let path = updater::download_path(dir);
+        let progress = |percent| self.emit(Event::UpdateProgress(percent));
+        updater::download(&self.http, update, &path, progress).await?;
+        Ok(path)
+    }
+
+    async fn download_cover(&self, url: &str) -> reqwest::Result<bytes::Bytes> {
+        let request = self.http.get(url).timeout(Duration::from_secs(25));
+        let answer = request.send().await?.error_for_status()?;
+        // A small one is only a part of what the connection has read.
+        let mut file = Vec::from(answer.bytes().await?);
+        file.shrink_to_fit();
+        Ok(file.into())
+    }
+
+    /// Do this as soon as a processor has time for it.
+    async fn compute<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let _turn = self.processors.acquire().await.ok()?;
+        self.rt.spawn_blocking(work).await.ok()
+    }
+
+    /// `file` is not always a picture.
+    async fn unpack_cover(&self, file: bytes::Bytes) -> Option<Cover> {
+        self.compute(|| Cover::decode(file)).await.flatten()
     }
 
     /// The player got to the end of a track by itself.
@@ -360,9 +395,10 @@ impl Shared {
             let source = Arc::clone(&track);
             // The audio at `start` may still have to be downloaded.
             let prepared = tokio::task::spawn_blocking(move || {
-                PlayerRemote::prepare_source(&source, buffer, start)
+                let prepared = remote.prepare_source(&source, buffer, start);
+                (remote, prepared)
             });
-            let prepared = prepared.await.context("Decoder task died")?;
+            let (remote, prepared) = prepared.await.context("Decoder task died")?;
             anyhow::Ok((remote, prepared.context("Playback error")?))
         };
         let result = result.await;
@@ -396,7 +432,26 @@ impl Shared {
                     snap.duration_ms = duration.as_millis() as u64;
                 }
                 crate::media_session::set_state(snap);
+                #[cfg(target_os = "android")]
+                self.show_cover(&track);
                 Event::Playing(track, total)
+            }
+        });
+    }
+
+    /// The notification has a picture even if a song starts while there is no
+    /// window. With one, the UI asks for it anyway.
+    #[cfg(target_os = "android")]
+    fn show_cover(self: &Arc<Self>, track: &Arc<SavedTrack>) {
+        if crate::media_session::has_window() {
+            return;
+        }
+        let (shared, track) = (Arc::clone(self), Arc::clone(track));
+        self.rt.spawn(async move {
+            if let Some(url) = &track.cover
+                && let Ok(file) = shared.download_cover(url).await
+            {
+                crate::media_session::set_cover(track.id, file);
             }
         });
     }
@@ -411,7 +466,7 @@ impl Shared {
         log::info!(
             "streaming '{}' as {} at {} b/s (resolved in {resolve_ms} ms)",
             track.title,
-            stream.mime,
+            stream.codec,
             stream.bitrate
         );
 
@@ -458,10 +513,20 @@ impl Shared {
 }
 
 pub struct Engine {
-    /// Ends all tasks when it is dropped.
-    rt: tokio::runtime::Runtime,
+    /// There until the engine is dropped, which ends all tasks.
+    rt: Option<tokio::runtime::Runtime>,
     rx: Receiver<Event>,
     shared: Arc<Shared>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // It would wait for what the system is asked for at the moment. A name
+        // server can take many seconds to answer.
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
 }
 
 impl Engine {
@@ -472,11 +537,17 @@ impl Engine {
     pub(crate) fn with(ctx: egui::Context, http: reqwest::Client) -> anyhow::Result<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(3)
+            // It takes time to start a thread, and drivers of graphics cards can
+            // keep memory for each one that there ever was. So whoever has
+            // nothing to do waits for the next work.
+            .thread_keep_alive(Duration::MAX)
             .enable_all()
             .build()?;
+        let processors = std::thread::available_parallelism()?;
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = Shared {
             rt: rt.handle().clone(),
+            processors: Semaphore::new(processors.get()),
             dz: Deezer::new(http.clone()),
             yt: YouTubeSource::new(http.clone())?,
             http,
@@ -490,7 +561,7 @@ impl Engine {
             listening: Mutex::default(),
         };
         Ok(Self {
-            rt,
+            rt: Some(rt),
             rx,
             shared: Arc::new(shared),
         })
@@ -502,15 +573,20 @@ impl Engine {
         &self.shared
     }
 
+    /// Where to do what takes long or has to wait.
+    pub fn threads(&self) -> &Handle {
+        &self.shared.rt
+    }
+
     /// Run a task that has everything at hand.
     fn spawn<F>(&self, task: impl FnOnce(Arc<Shared>) -> F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.rt.spawn(task(Arc::clone(&self.shared)));
+        self.shared.rt.spawn(task(Arc::clone(&self.shared)));
     }
 
-    pub fn set_queue(&self, tracks: Vec<Arc<SavedTrack>>, pos: usize, follow: Follow) {
+    pub fn set_queue(&self, tracks: Tracks, pos: usize, follow: Follow) {
         let mut queue = self.shared.queue.lock().unwrap();
         queue.replace(tracks, pos, follow);
     }
@@ -539,8 +615,8 @@ impl Engine {
         self.shared.places.lock().unwrap().begun()
     }
 
-    /// The ids of the episodes that the listener has heard.
-    pub fn heard(&self) -> Arc<BTreeSet<u64>> {
+    /// The episodes that the listener has heard.
+    pub fn heard(&self) -> Heard {
         self.shared.places.lock().unwrap().heard()
     }
 
@@ -560,8 +636,8 @@ impl Engine {
         self.shared.ctx.request_repaint();
     }
 
-    pub fn set_downloads(&self, tracks: &[Arc<SavedTrack>]) {
-        *self.shared.downloads.lock().unwrap() = Downloads::of(tracks);
+    pub fn set_downloads(&self, tracks: Tracks) {
+        *self.shared.downloads.lock().unwrap() = Downloads(tracks);
     }
 
     pub fn queue(&self) -> QueueSnapshot {
@@ -575,9 +651,9 @@ impl Engine {
         *self.shared.player_remote.lock().unwrap() = Some(remote);
     }
 
-    /// Drain all pending events (called once per frame).
-    pub fn poll(&self) -> Vec<Event> {
-        self.rx.try_iter().collect()
+    /// What has happened since the last time, one after the other.
+    pub fn poll(&self) -> Option<Event> {
+        self.rx.try_recv().ok()
     }
 
     // ---- updates ---------------------------------------------------------
@@ -592,20 +668,26 @@ impl Engine {
         });
     }
 
-    pub fn install_update(&self, update: Arc<Update>, dir: PathBuf) {
+    /// Get the new version before anybody asks for it. Then the button only has
+    /// to install it.
+    pub fn fetch_update(&self, update: Arc<Update>, dir: Arc<Path>) {
         self.spawn(|shared| async move {
-            let progress = |share| shared.emit(Event::UpdateProgress(share));
-            let result = async {
-                let path = updater::download_path(&dir)?;
-                updater::download(&shared.http, &update, &path, progress).await?;
-                progress(1.0);
-                updater::install(&path).await
+            if let Err(e) = shared.fetch_update(&update, &dir).await {
+                log::warn!("fetch the new version: {e:#}");
+            }
+        });
+    }
+
+    pub fn install_update(&self, update: Arc<Update>, dir: Arc<Path>) {
+        self.spawn(|shared| async move {
+            let result = match shared.fetch_update(&update, &dir).await {
+                Ok(path) => updater::install(&path).await,
+                Err(e) => Err(e),
             };
-            let result = result.await;
             if let Err(e) = &result {
                 log::warn!("update: {e:#}");
             }
-            shared.emit(Event::UpdateStopped(result.map(|_| ())));
+            shared.emit(Event::UpdateEnded(result));
         });
     }
 
@@ -637,7 +719,7 @@ impl Engine {
         });
     }
 
-    pub fn search(&self, query: String) {
+    pub fn search(&self, query: Text) {
         self.spawn(|shared| async move {
             let results = search::search(&shared.dz, shared.yt.innertube(), &query).await;
             if let Err(e) = &results {
@@ -658,7 +740,7 @@ impl Engine {
                     Link::Maker(track) => {
                         let video = shared.yt.match_video(track).await?;
                         let found = yt.describe(&[video]).await?;
-                        let mut pages = found.iter().flat_map(|track| &track.pages);
+                        let mut pages = found.iter().flat_map(|track| &*track.pages);
                         let by = pages.find(|page| page.kind.is_maker());
                         yt.page(by.context("nobody has a page")?).await
                     }
@@ -686,7 +768,7 @@ impl Engine {
     // ---- tunnel ----------------------------------------------------------
 
     /// Use a tunnel that the user enabled earlier.
-    pub fn restore_tunnel(&self, profile: Profile) {
+    pub fn restore_tunnel(&self, profile: Arc<Profile>) {
         self.shared.yt.set_tunnel(Some(profile));
     }
 
@@ -696,8 +778,8 @@ impl Engine {
         self.spawn(|shared| async move {
             shared.emit(match tunnel::register_warp(&shared.http).await {
                 Ok(profile) => {
-                    // One is for the connection, and one for the library.
-                    shared.yt.set_tunnel(Some(profile.clone()));
+                    let profile = Arc::new(profile);
+                    shared.yt.set_tunnel(Some(Arc::clone(&profile)));
                     Event::TunnelReady(profile)
                 }
                 Err(e) => {
@@ -708,7 +790,7 @@ impl Engine {
         });
     }
 
-    pub fn disable_tunnel(&self, profile: Profile) {
+    pub fn disable_tunnel(&self, profile: Arc<Profile>) {
         self.shared.yt.set_tunnel(None);
         self.spawn(|shared| async move {
             if let Err(e) = tunnel::unregister_warp(&shared.http, &profile).await {
@@ -733,28 +815,29 @@ impl Engine {
         });
     }
 
-    pub fn fetch_cover(&self, url: Arc<str>) {
+    pub fn fetch_cover(&self, url: Text) {
         self.spawn(|shared| async move {
-            let cover = async {
-                let bytes = shared
-                    .http
-                    .get(&*url)
-                    .timeout(std::time::Duration::from_secs(25))
-                    .send()
-                    .await
-                    .ok()?
-                    .error_for_status()
-                    .ok()?
-                    .bytes()
-                    .await
-                    .ok()?;
-                tokio::task::spawn_blocking(move || Cover::decode(bytes))
-                    .await
-                    .ok()?
-            }
-            .await;
+            let cover = match shared.download_cover(&url).await {
+                Ok(file) => shared.unpack_cover(file).await,
+                Err(_) => None,
+            };
             shared.emit(Event::Cover(url, cover));
         });
+    }
+
+    /// The pixels of a cover that arrived before.
+    pub fn unpack_cover(&self, url: Text, file: bytes::Bytes) {
+        self.spawn(|shared| async move {
+            let cover = shared.unpack_cover(file).await;
+            shared.emit(Event::Cover(url, cover));
+        });
+    }
+
+    /// Those of all these, for which the UI waits.
+    pub fn unpack_covers(&self, files: Vec<bytes::Bytes>) -> Vec<Option<Cover>> {
+        let covers = files.into_iter();
+        let covers = covers.map(|file| self.shared.unpack_cover(file));
+        self.shared.rt.block_on(futures::future::join_all(covers))
     }
 
     // ---- playback / download --------------------------------------------
@@ -765,7 +848,7 @@ impl Engine {
 
     /// Offline playback must never replace a full song with a preview.
     /// Only resolve the full stream and publish the file after a complete write.
-    pub fn download(&self, mut track: Arc<SavedTrack>, dest: PathBuf) {
+    pub fn download(&self, mut track: Arc<SavedTrack>, mut dest: PathBuf) {
         self.spawn(|shared| async move {
             let yt = &shared.yt;
             // Save the exact recording alongside the catalog ID so future
@@ -787,11 +870,7 @@ impl Engine {
                     return;
                 }
             };
-            let dest = if stream.mime.starts_with("audio/mp4") {
-                dest.with_extension("m4a")
-            } else {
-                dest
-            };
+            dest.set_extension(stream.extension());
             let temp = dest.with_extension("partial");
             let download: anyhow::Result<()> = async {
                 yt.download(stream, &temp).await?;
@@ -801,7 +880,7 @@ impl Engine {
             .await;
             match download {
                 Ok(()) => {
-                    let path = dest.to_string_lossy().into_owned();
+                    let path = dest.to_string_lossy().into();
                     Arc::make_mut(&mut track).local_path = Some(path);
                     // The UI may be asleep when the next radio track starts.
                     let known = Arc::clone(&track);
@@ -833,6 +912,7 @@ impl Engine {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
     async fn skipping_cancels_the_fetch_and_releases_blocking_readers() {
@@ -847,7 +927,7 @@ mod tests {
             let (ready, running) = tokio::sync::oneshot::channel();
             let writer = buffer.clone();
             playback.start_transfer(&buffer, async move {
-                writer.append(b"pcm");
+                writer.append("pcm");
                 let _ = ready.send(());
                 std::future::pending::<()>().await;
             });
@@ -872,15 +952,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_end_of_the_app_does_not_wait_for_a_name_server() {
+        let nowhere = crate::http::nowhere().unwrap();
+        let engine = Engine::with(egui::Context::default(), nowhere).unwrap();
+        let (asked, question) = std::sync::mpsc::channel();
+        let (answer, silence) = std::sync::mpsc::channel::<()>();
+        engine.spawn(|_| async {
+            // This is how reqwest looks up a name.
+            let lookup = move || {
+                asked.send(()).unwrap();
+                let _ = silence.recv_timeout(Duration::from_secs(5));
+            };
+            let _ = tokio::task::spawn_blocking(lookup).await;
+        });
+        question.recv().unwrap();
+        let quit = Instant::now();
+        drop(engine);
+        assert!(quit.elapsed() < Duration::from_secs(1));
+        drop(answer);
+    }
+
+    #[test]
+    fn a_page_full_of_covers_takes_no_more_threads_than_there_are_processors() {
+        let nowhere = crate::http::nowhere().unwrap();
+        let engine = Engine::with(egui::Context::default(), nowhere).unwrap();
+        let processors = std::thread::available_parallelism().unwrap().get();
+        let busy = Arc::new(AtomicUsize::new(0));
+        let covers = (0..10 * processors).map(|_| {
+            let busy = Arc::clone(&busy);
+            engine.shared.compute(move || {
+                let others = busy.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(10));
+                busy.fetch_sub(1, Ordering::SeqCst);
+                others + 1
+            })
+        });
+        let busy = engine.threads().block_on(futures::future::join_all(covers));
+        let most = busy.into_iter().flatten().max().unwrap();
+        assert!(most <= processors, "{most}");
+    }
+
     /// An engine whose player nobody hears, and some seconds of downloaded
     /// audio.
-    fn offline(name: &str) -> (Engine, Option<String>) {
+    fn offline(name: &str) -> (Engine, Option<Text>) {
         let nowhere = crate::http::nowhere().unwrap();
         let engine = Engine::with(egui::Context::default(), nowhere).unwrap();
         engine.set_player_remote(PlayerRemote::silent());
         let path = std::env::temp_dir().join(format!("sonzeira-{name}.webm"));
         std::fs::write(&path, crate::audio::test_webm(4)).unwrap();
-        (engine, Some(path.to_string_lossy().into_owned()))
+        (engine, Some(path.to_string_lossy().into()))
     }
 
     #[test]
@@ -903,8 +1024,8 @@ mod tests {
         // A fixed queue exercises the notification's Next path with no refill
         // request. It was there before the downloads, like a sleeping UI.
         let queue = vec![Arc::default(), Arc::clone(&radio), Arc::clone(&saved)];
-        engine.set_queue(queue, 0, Follow::Nothing);
-        engine.set_downloads(std::slice::from_ref(&saved));
+        engine.set_queue(queue.into(), 0, Follow::Nothing);
+        engine.set_downloads(vec![Arc::clone(&saved)].into());
         assert!(notification.media_next());
         let receive = || engine.rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(receive(), Event::PlaybackStarted));
@@ -929,7 +1050,7 @@ mod tests {
         let shared = engine.shared();
         let remote = shared.player_remote.lock().unwrap().clone().unwrap();
         let play = |tracks: &[Arc<SavedTrack>], start| {
-            engine.set_queue(tracks.to_vec(), 0, Follow::Nothing);
+            engine.set_queue(tracks.to_vec().into(), 0, Follow::Nothing);
             engine.play(Arc::clone(&tracks[0]), Duration::from_secs(start));
         };
         // Where the player is once it has the audio.
@@ -966,13 +1087,13 @@ mod tests {
         assert_eq!(starts(), 3);
         shared.keep_place();
         assert_eq!(place(), [3]);
-        assert!(engine.heard().is_empty());
+        let heard = || [1, 2].map(|id| engine.heard().contains(id));
+        assert_eq!(heard(), [false, false]);
         shared.track_ended();
         assert_eq!((starts(), place()), (0, vec![]));
         assert_eq!(engine.queue().current().unwrap().id, 2);
-        assert!(engine.heard().iter().eq([&1]), "a song does not count");
         shared.track_ended();
-        assert_eq!(engine.heard().len(), 1);
+        assert_eq!(heard(), [true, false], "a song does not count");
         play(&both[..1], 0);
         assert_eq!(starts(), 0);
     }
@@ -989,7 +1110,7 @@ mod tests {
         let shared = engine.shared();
         let remote = shared.player_remote.lock().unwrap().clone().unwrap();
         let play = || {
-            engine.set_queue(vec![Arc::clone(&episode)], 0, Follow::Nothing);
+            engine.set_queue(vec![Arc::clone(&episode)].into(), 0, Follow::Nothing);
             engine.play(Arc::clone(&episode), Duration::ZERO);
             while !matches!(
                 engine.rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -1014,14 +1135,14 @@ mod tests {
         engine.set_heard(1, true);
         assert_eq!(keep_at(2), None);
         engine.set_heard(1, false);
-        assert!(engine.heard().is_empty());
+        assert!(!engine.heard().contains(1));
         assert_eq!(keep_at(2), Some((2, true)));
         // Once more from the start, as nothing else is known of it.
         engine.set_heard(1, true);
         play();
         assert_eq!(remote.position().as_secs(), 0);
         assert_eq!(keep_at(1), Some((1, true)));
-        assert!(engine.heard().contains(&1));
+        assert!(engine.heard().contains(1));
     }
 
     #[test]
@@ -1036,12 +1157,12 @@ mod tests {
             id: 7,
             ..Default::default()
         });
-        engine.set_queue(vec![Arc::clone(&selected)], 0, Follow::Nothing);
+        engine.set_queue(vec![Arc::clone(&selected)].into(), 0, Follow::Nothing);
         engine.play(selected, Duration::ZERO);
         engine.shared().start_play(stale, Duration::ZERO);
         let receive = || engine.rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(receive(), Event::PlaybackStarted));
         assert!(matches!(receive(), Event::Playing(track, _) if track.id == 42));
-        assert!(engine.poll().is_empty());
+        assert!(engine.poll().is_none());
     }
 }

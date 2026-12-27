@@ -1,7 +1,11 @@
 package com.esound.rs;
 
+import android.Manifest;
+import android.app.AppOpsManager;
 import android.app.NativeActivity;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -10,13 +14,18 @@ import android.content.pm.PackageInstaller;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Log;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
+import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -98,46 +107,176 @@ public class EsoundActivity extends NativeActivity {
         }
     }
 
+    /** A key of a headset goes to whoever plays, also if that is another app. */
+    public void pressMediaKey(int code) {
+        AudioManager manager = getSystemService(AudioManager.class);
+        manager.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
+        manager.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
+    }
+
     // Rust waits for one answer to each installUpdate call.
     private static native void onInstallResult(int status);
 
-    /**
-     * Give a new version of the app to the package installer. Android asks the
-     * user first, unless it is version 12 or later and trusts the app already.
-     */
-    public void installUpdate(String path) throws IOException {
-        File apk = new File(path);
-        PackageInstaller installer = getPackageManager().getPackageInstaller();
-        PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
-                PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-        params.setAppPackageName(getPackageName());
-        params.setSize(apk.length());
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            params.setRequireUserAction(
-                    PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
-        }
-        int id = installer.createSession(params);
-        try (PackageInstaller.Session session = installer.openSession(id)) {
-            try (InputStream in = new FileInputStream(apk);
-                    OutputStream out = session.openWrite("app", 0, apk.length())) {
-                byte[] buffer = new byte[1 << 16];
-                for (int read; (read = in.read(buffer)) > 0; ) {
-                    out.write(buffer, 0, read);
+    private static final String UPDATING = "updating";
+    /** The new version, while the user is in the settings to allow it. */
+    private String waiting;
+    private Toast hint;
+    /** Android ended the app meanwhile, and the user did allow it. */
+    private boolean goesOn;
+    private final AppOpsManager.OnOpChangedListener allowed =
+            new AppOpsManager.OnOpChangedListener() {
+                @Override
+                public void onOpChanged(String op, String packageName) {
+                    if (getPackageManager().canRequestPackageInstalls()) {
+                        startActivity(comeBack());
+                    }
                 }
-                session.fsync(out);
+            };
+
+    /**
+     * Replace the app with the new version in this file. The first time, the
+     * user has to allow that in the settings. If the package installer had to
+     * send them there, it would leave them there, with the settings in the
+     * place of the app.
+     */
+    public void installUpdate(final String path) {
+        if (getPackageManager().canRequestPackageInstalls()) {
+            install(path);
+            return;
+        }
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.fromParts("package", getPackageName(), null)));
+                } catch (ActivityNotFoundException e) {
+                    Log.w(TAG, "install", e);
+                    onInstallResult(PackageInstaller.STATUS_FAILURE);
+                    return;
+                }
+                waiting = path;
+                String op = AppOpsManager.permissionToOp(
+                        Manifest.permission.REQUEST_INSTALL_PACKAGES);
+                if (op != null) {
+                    getSystemService(AppOpsManager.class)
+                            .startWatchingMode(op, getPackageName(), allowed);
+                }
+                // Android 8 tells nobody that the user allows this, and Android 11
+                // ends the app as soon as they do. Then nobody else can bring it
+                // back.
+                int text = op == null || Build.VERSION.SDK_INT == Build.VERSION_CODES.R
+                        ? R.string.update_allow_and_return : R.string.update_allow;
+                hint = Toast.makeText(EsoundActivity.this,
+                        UpdateReceiver.speaking(EsoundActivity.this).getText(text),
+                        Toast.LENGTH_LONG);
+                hint.show();
             }
-            // Before Android 13 any app can send to a registered receiver, and
-            // this one starts the activity it is told to. Nobody else knows the
-            // name of the action.
-            String action = getPackageName() + ".INSTALL." + UUID.randomUUID();
-            listenForResult(action);
-            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        final String path = waiting;
+        if (path == null) {
+            return;
+        }
+        waiting = null;
+        hint.cancel();
+        getSystemService(AppOpsManager.class).stopWatchingMode(allowed);
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            onInstallResult(PackageInstaller.STATUS_FAILURE_ABORTED);
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                install(path);
+            }
+        }).start();
+    }
+
+    /** Whether to go on with an update that Android interrupted. */
+    public boolean goesOnUpdating() {
+        return goesOn;
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean(UPDATING, waiting != null);
+    }
+
+    /** Whether the user pays for what goes over the network. */
+    public boolean isNetworkMetered() {
+        return getSystemService(ConnectivityManager.class).isActiveNetworkMetered();
+    }
+
+    /** Whether the app opens again after an update, see {@link UpdateReceiver}. */
+    public boolean returnsByItself() {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Build.VERSION.SDK_INT >= 37;
+    }
+
+    /** Whether there can be a notification to open it. */
+    public boolean canNotify() {
+        return getSystemService(NotificationManager.class).areNotificationsEnabled();
+    }
+
+    /**
+     * Hand the file to the package installer, whose answer comes later. Before
+     * Android 12 it always asks the user first. After that it only asks if the
+     * last update was seconds ago, or if the app targets too old an Android.
+     */
+    private void install(String path) {
+        PackageInstaller installer = getPackageManager().getPackageInstaller();
+        int id = 0;
+        try {
+            File apk = new File(path);
+            PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+                    PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            params.setAppPackageName(getPackageName());
+            params.setSize(apk.length());
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                flags |= PendingIntent.FLAG_MUTABLE; // The installer adds the result.
+                params.setRequireUserAction(
+                        PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
             }
-            Intent result = new Intent(action).setPackage(getPackageName());
-            session.commit(PendingIntent.getBroadcast(this, id, result, flags)
-                    .getIntentSender());
+            id = installer.createSession(params);
+            try (PackageInstaller.Session session = installer.openSession(id)) {
+                copy(apk, session);
+                // Before Android 13 any app can send to a registered receiver,
+                // and this one starts the activity it is told to. Nobody else
+                // knows the name of the action.
+                String action = getPackageName() + ".INSTALL." + UUID.randomUUID();
+                listenForResult(action);
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    flags |= PendingIntent.FLAG_MUTABLE; // The installer adds the result.
+                }
+                Intent result = new Intent(action).setPackage(getPackageName());
+                session.commit(PendingIntent.getBroadcast(this, id, result, flags)
+                        .getIntentSender());
+            }
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "install", e);
+            if (id != 0) {
+                installer.abandonSession(id); // Its copy of the file would stay.
+            }
+            // The installer first takes the space for the whole file.
+            onInstallResult(e instanceof IOException
+                    ? PackageInstaller.STATUS_FAILURE_STORAGE
+                    : PackageInstaller.STATUS_FAILURE);
+        }
+    }
+
+    private static void copy(File apk, PackageInstaller.Session session) throws IOException {
+        try (InputStream in = new FileInputStream(apk);
+                OutputStream out = session.openWrite("app", 0, apk.length())) {
+            byte[] buffer = new byte[1 << 16];
+            for (int read; (read = in.read(buffer)) > 0; ) {
+                out.write(buffer, 0, read);
+            }
+            session.fsync(out);
         }
     }
 
@@ -163,6 +302,35 @@ public class EsoundActivity extends NativeActivity {
             registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(receiver, filter);
+        }
+    }
+
+    private static final String SHOW_PLAYER = "com.esound.rs.action.SHOW_PLAYER";
+
+    private static native void onShowPlayer();
+
+    /**
+     * Rust does not survive a second activity, so the one that is there comes
+     * to the front.
+     */
+    private Intent comeBack() {
+        return new Intent(this, EsoundActivity.class)
+                .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+    }
+
+    /** What a tap on the notification does. */
+    public PendingIntent showPlayer() {
+        return PendingIntent.getActivity(this, 0, comeBack().setAction(SHOW_PLAYER),
+                PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (SHOW_PLAYER.equals(intent.getAction())) {
+            onShowPlayer();
         }
     }
 
@@ -206,8 +374,12 @@ public class EsoundActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         Log.i(TAG, "onCreate");
+        // Rust starts in there and may ask for it.
+        goesOn = savedInstanceState != null && savedInstanceState.getBoolean(UPDATING)
+                && getPackageManager().canRequestPackageInstalls();
         super.onCreate(savedInstanceState);
         watchKeyboard();
+        UpdateReceiver.clear(this);
     }
 
     @Override

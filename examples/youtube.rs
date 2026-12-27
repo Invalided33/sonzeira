@@ -22,6 +22,7 @@ use esound_rs::models::SavedTrack;
 use esound_rs::source::{GrowingBuffer, YouTubeSource};
 use esound_rs::youtube::{Innertube, SearchKind};
 use esound_rs::{http, tunnel};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[tokio::main]
@@ -35,8 +36,8 @@ async fn main() -> anyhow::Result<()> {
         [] => {}
         ["--network"] => return check_network(http).await,
         ["--tunnel"] => {
-            let profile = tunnel::register_warp(&http).await?;
-            let result = check_tunnel(&http, profile.clone()).await;
+            let profile = Arc::new(tunnel::register_warp(&http).await?);
+            let result = check_tunnel(&http, Arc::clone(&profile)).await;
             tunnel::unregister_warp(&http, &profile)
                 .await
                 .context("delete the temporary WARP device")?;
@@ -87,7 +88,7 @@ async fn check_network(http: reqwest::Client) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn check_tunnel(http: &reqwest::Client, profile: tunnel::Profile) -> anyhow::Result<()> {
+async fn check_tunnel(http: &reqwest::Client, profile: Arc<tunnel::Profile>) -> anyhow::Result<()> {
     let route = tunnel::Tunnel::open(&profile).await?;
     let direct = Innertube::new(http.clone());
     let tunnelled = Innertube::new(route.client(http::builder()?)?);
@@ -135,7 +136,7 @@ async fn check_stream(yt: &YouTubeSource, track: &SavedTrack) -> anyhow::Result<
         "{} — {}: {} at {} b/s, resolved in {:?}",
         track.artist,
         track.title,
-        stream.mime,
+        stream.codec,
         stream.bitrate,
         started.elapsed()
     );

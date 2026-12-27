@@ -7,36 +7,190 @@
 //!
 //! A track has a dozen texts and is in many places at once, such as a list, the
 //! queue, the player and the library. All of them share it as an
-//! `Arc<SavedTrack>`. The types that hold lists do not implement `Clone`, so
-//! nobody copies one by accident. `Arc::make_mut` does copy, without a word, as
-//! soon as anybody else has the track, too.
+//! `Arc<SavedTrack>`, and share the lists and the texts as well. A clone of one
+//! of these types only counts who has them. Whoever wants to change something
+//! asks for its own, with `own` for a list and `Arc::make_mut` for a track. That
+//! is a copy only if somebody else still needs the old one.
 
-use serde::{Deserialize, Serialize};
+use crate::language::say;
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use smol_str::{SmolStr, format_smolstr};
+use std::cell::RefCell;
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+
+/// A text that is made once and shared after that. A short one is a part of
+/// whatever has it, and needs no memory of its own.
+pub type Text = SmolStr;
+
+/// Songs in their order. The library, the queue and whatever shows them have
+/// the same list, until one of them changes its own.
+pub type Tracks = Arc<Vec<Arc<SavedTrack>>>;
+
+/// Something in a file that is shared from then on. On its own, serde puts it
+/// into a box first and moves it out again.
+struct Shared<T>(Arc<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
+    fn deserialize<D: Deserializer<'de>>(file: D) -> Result<Self, D::Error> {
+        T::deserialize(file).map(|value| Self(Arc::new(value)))
+    }
+}
+
+pub(crate) fn read_shared<'de, D, T>(file: D) -> Result<Arc<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Shared::deserialize(file).map(|value| value.0)
+}
+
+/// A list to change, such as by adding `more` to it. Whoever else has it keeps
+/// it as it is, and only then this becomes another one.
+pub(crate) fn own<T: Clone>(list: &mut Arc<Vec<T>>, more: usize) -> &mut Vec<T> {
+    if Arc::strong_count(list) > 1 {
+        let mut other = Vec::with_capacity(list.len() + more);
+        other.extend_from_slice(list);
+        *list = Arc::new(other);
+    }
+    Arc::make_mut(list)
+}
+
+/// Knows a list again. While somebody does, it does not change where it is: the
+/// changed one is another list, although nothing in it is copied for that.
+#[derive(Default)]
+pub(crate) struct Seen(Weak<Vec<Arc<SavedTrack>>>);
+
+impl Seen {
+    /// Whether it is another one than the last time.
+    pub fn is_new(&mut self, list: &Tracks) -> bool {
+        let is_new = !std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(list));
+        if is_new {
+            self.0 = Arc::downgrade(list);
+        }
+        is_new
+    }
+}
+
+pub(crate) fn read_tracks<'de, D: Deserializer<'de>>(file: D) -> Result<Tracks, D::Error> {
+    let tracks = Vec::<Shared<SavedTrack>>::deserialize(file)?;
+    // The list stays where it is.
+    Ok(Arc::new(tracks.into_iter().map(|track| track.0).collect()))
+}
+
+thread_local! {
+    /// Memory where texts and lists come together that arrive in pieces. It is
+    /// used over and over again, and only the result takes some of its own.
+    static DRAFTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static LISTS: RefCell<Vec<Vec<PageLink>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Write a text piece by piece.
+pub(crate) fn compose(write: impl FnOnce(&mut String)) -> Text {
+    let mut draft = DRAFTS.with_borrow_mut(Vec::pop).unwrap_or_default();
+    write(&mut draft);
+    let text = Text::from(&*draft);
+    draft.clear();
+    DRAFTS.with_borrow_mut(|drafts| drafts.push(draft));
+    text
+}
+
+/// Put a list of pages together, one after the other.
+pub(crate) fn share(add: impl FnOnce(&mut Vec<PageLink>)) -> Arc<[PageLink]> {
+    let mut list = LISTS.with_borrow_mut(Vec::pop).unwrap_or_default();
+    add(&mut list);
+    let pages = if list.is_empty() {
+        Arc::default()
+    } else {
+        Arc::from_iter(list.drain(..))
+    };
+    LISTS.with_borrow_mut(|lists| lists.push(list));
+    pages
+}
+
+fn read_pages<'de, D: Deserializer<'de>>(file: D) -> Result<Arc<[PageLink]>, D::Error> {
+    struct Pages;
+
+    impl<'de> Visitor<'de> for Pages {
+        type Value = Arc<[PageLink]>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list of pages")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut file: A) -> Result<Self::Value, A::Error> {
+            let mut result = Ok(());
+            let pages = share(|pages| {
+                while let Some(page) = file.next_element().transpose() {
+                    match page {
+                        Ok(page) => pages.push(page),
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
+                    }
+                }
+            });
+            result.map(|()| pages)
+        }
+    }
+
+    file.deserialize_seq(Pages)
+}
+
+/// A text to be compared with others. Neither capitals nor the space around it
+/// make a difference.
+#[derive(Debug, Clone, Copy)]
+pub struct Caseless<T>(pub T);
+
+impl<T: AsRef<str>> Caseless<T> {
+    fn letters(&self) -> impl Iterator<Item = char> {
+        // A capital sigma does not say which one of the two small ones it is.
+        let same = |letter| if letter == 'ς' { 'σ' } else { letter };
+        let letters = self.0.as_ref().trim().chars();
+        letters.flat_map(char::to_lowercase).map(same)
+    }
+}
+
+impl<T: AsRef<str>> PartialEq for Caseless<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.letters().eq(other.letters())
+    }
+}
+
+impl<T: AsRef<str>> Eq for Caseless<T> {}
+
+impl<T: AsRef<str>> Hash for Caseless<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.letters().for_each(|letter| letter.hash(state));
+    }
+}
+
+/// Where a text has these words, in capitals or not. The words are ASCII.
+pub(crate) fn places(text: &str, words: &str) -> impl Iterator<Item = usize> {
+    let parts = text.as_bytes().windows(words.len()).enumerate();
+    let same = |part: &[u8]| part.eq_ignore_ascii_case(words.as_bytes());
+    parts.filter_map(move |(at, part)| same(part).then_some(at))
+}
 
 // ---------------------------------------------------------------------------
 // Deezer network shapes (public API: https://api.deezer.com)
 // ---------------------------------------------------------------------------
 
-/// A paged list wrapper (`{ "data": [...], "total": n, "next": url }`).
+/// A list, `{ "data": [...] }`. Like everything here, it says a lot more, which
+/// nobody reads.
 #[derive(Debug, Deserialize)]
 pub struct DzList<T> {
     #[serde(default = "Vec::new")]
     pub data: Vec<T>,
-    #[serde(default)]
-    pub total: Option<u64>,
-    #[serde(default)]
-    pub next: Option<String>,
 }
 
 impl<T> Default for DzList<T> {
     fn default() -> Self {
-        Self {
-            data: Vec::new(),
-            total: None,
-            next: None,
-        }
+        Self { data: Vec::new() }
     }
 }
 
@@ -45,21 +199,7 @@ pub struct DzArtist {
     #[serde(default)]
     pub id: u64,
     #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub picture: Option<String>,
-    #[serde(default)]
-    pub picture_small: Option<String>,
-    #[serde(default)]
-    pub picture_medium: Option<String>,
-    #[serde(default)]
-    pub picture_big: Option<String>,
-    #[serde(default)]
-    pub picture_xl: Option<String>,
-    #[serde(default)]
-    pub nb_album: Option<u64>,
-    #[serde(default)]
-    pub nb_fan: Option<u64>,
+    pub name: Text,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -67,27 +207,21 @@ pub struct DzAlbum {
     #[serde(default)]
     pub id: u64,
     #[serde(default)]
-    pub title: String,
+    pub title: Text,
     #[serde(default)]
-    pub cover: Option<String>,
+    pub cover: Option<Text>,
     #[serde(default)]
-    pub cover_small: Option<String>,
+    pub cover_medium: Option<Text>,
     #[serde(default)]
-    pub cover_medium: Option<String>,
-    #[serde(default)]
-    pub cover_big: Option<String>,
-    #[serde(default)]
-    pub cover_xl: Option<String>,
+    pub cover_big: Option<Text>,
     #[serde(default)]
     pub nb_tracks: Option<u64>,
     #[serde(default)]
-    pub release_date: Option<String>,
+    pub release_date: Option<Text>,
     #[serde(default)]
     pub artist: Option<DzArtist>,
     #[serde(default)]
     pub tracks: Option<DzList<DzTrack>>,
-    #[serde(default)]
-    pub genres: Option<DzList<DzGenre>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -95,34 +229,16 @@ pub struct DzTrack {
     #[serde(default)]
     pub id: u64,
     #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub title_short: Option<String>,
+    pub title: Text,
     /// Seconds.
     #[serde(default)]
     pub duration: u32,
-    #[serde(default)]
-    pub rank: Option<u64>,
     #[serde(default)]
     pub explicit_lyrics: bool,
     #[serde(default)]
     pub artist: Option<DzArtist>,
     #[serde(default)]
     pub album: Option<DzAlbum>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct DzGenre {
-    #[serde(default)]
-    pub id: i64,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub picture: Option<String>,
-    #[serde(default)]
-    pub picture_medium: Option<String>,
-    #[serde(default)]
-    pub picture_big: Option<String>,
 }
 
 /// `GET /chart` response.
@@ -132,8 +248,6 @@ pub struct DzChart {
     pub tracks: DzList<DzTrack>,
     #[serde(default)]
     pub albums: DzList<DzAlbum>,
-    #[serde(default)]
-    pub artists: DzList<DzArtist>,
 }
 
 // ---------------------------------------------------------------------------
@@ -163,31 +277,35 @@ impl Kind {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SavedTrack {
     pub id: u64,
-    pub title: String,
-    pub artist: String,
+    pub title: Text,
+    pub artist: Text,
     pub artist_id: u64,
-    pub album: String,
+    pub album: Text,
     pub album_id: u64,
     /// Album art (medium).
-    pub cover: Option<String>,
+    pub cover: Option<Text>,
     /// Preserve the exact recording returned by YouTube Music radio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub youtube_id: Option<String>,
+    pub youtube_id: Option<Text>,
     /// In seconds, or 0 as long as nobody has said it.
     pub duration: u32,
     pub explicit: bool,
     /// When the audio has been downloaded, the absolute local path.
     #[serde(default)]
-    pub local_path: Option<String>,
+    pub local_path: Option<Text>,
     #[serde(default, skip_serializing_if = "Kind::is_music")]
     pub kind: Kind,
     /// Who made it and what it is part of, as far as they have pages.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pages: Vec<PageLink>,
+    #[serde(
+        default,
+        deserialize_with = "read_pages",
+        skip_serializing_if = "<[_]>::is_empty"
+    )]
+    pub pages: Arc<[PageLink]>,
     /// What else the service says about it where it lists it, in the
     /// listener's language, such as how long ago it came out.
     #[serde(skip)]
-    pub note: String,
+    pub note: Text,
 }
 
 impl From<DzTrack> for SavedTrack {
@@ -217,20 +335,16 @@ impl From<DzTrack> for SavedTrack {
 pub const DOT: &str = "  ·  ";
 
 /// A playing time, as `m:ss` or `h:mm:ss`.
-pub fn clock(seconds: u32) -> String {
+pub fn clock(seconds: u32) -> Text {
     let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
+        format_smolstr!("{h}:{m:02}:{s:02}")
     } else {
-        format!("{m}:{s:02}")
+        format_smolstr!("{m}:{s:02}")
     }
 }
 
 impl SavedTrack {
-    pub fn duration_label(&self) -> String {
-        clock(self.duration)
-    }
-
     /// Its audio, as long as that is on this device.
     pub fn file(&self) -> Option<&Path> {
         let path = self.local_path.as_deref().map(Path::new);
@@ -279,11 +393,11 @@ impl PageKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageLink {
     pub kind: PageKind,
-    pub name: String,
-    pub id: String,
+    pub name: Text,
+    pub id: Text,
     /// Which part of the page, in the service's own terms.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub params: String,
+    #[serde(default, skip_serializing_if = "Text::is_empty")]
+    pub params: Text,
 }
 
 impl PageLink {
@@ -319,9 +433,9 @@ pub enum Shape {
 /// An entry that opens a page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Card {
-    pub title: String,
-    pub subtitle: String,
-    pub cover: Option<String>,
+    pub title: Text,
+    pub subtitle: Text,
+    pub cover: Option<Text>,
     pub shape: Shape,
     pub link: Link,
 }
@@ -350,6 +464,13 @@ impl Item {
         match self {
             Self::Track(_, shape) => *shape,
             Self::Card(card) => card.shape,
+        }
+    }
+
+    pub fn track(&self) -> Option<&Arc<SavedTrack>> {
+        match self {
+            Self::Track(track, _) => Some(track),
+            Self::Card(_) => None,
         }
     }
 
@@ -416,7 +537,7 @@ impl Follow {
 /// Entries that belong together.
 #[derive(Debug, Default, PartialEq)]
 pub struct Shelf {
-    pub title: String,
+    pub title: Text,
     pub layout: Layout,
     pub items: Vec<Item>,
     /// All of them, where these are only some.
@@ -453,10 +574,7 @@ impl Shelf {
     }
 
     pub fn tracks(&self) -> impl Iterator<Item = &Arc<SavedTrack>> {
-        self.items.iter().filter_map(|item| match item {
-            Item::Track(track, _) => Some(track),
-            Item::Card(_) => None,
-        })
+        self.items.iter().filter_map(Item::track)
     }
 }
 
@@ -465,26 +583,27 @@ impl Shelf {
 pub struct Page {
     /// Without one, the page is only a list.
     pub link: Option<PageLink>,
-    pub title: String,
+    pub title: Text,
     /// Such as the year of an album or the audience of an artist.
-    pub subtitle: String,
-    pub about: String,
-    pub picture: Option<(String, Shape)>,
+    pub subtitle: Text,
+    pub about: Text,
+    pub picture: Option<(Text, Shape)>,
     /// A small one for lists, if the large one has another shape.
-    pub icon: Option<String>,
+    pub icon: Option<Text>,
     /// Who made it, word by word. Names can have pages.
-    pub by: Vec<(String, Option<Link>)>,
+    pub by: Vec<(Text, Option<Link>)>,
     pub shelves: Vec<Shelf>,
     /// What all tracks of the page have in common. Their rows leave it out.
     pub common: Arc<SavedTrack>,
 }
 
 /// A user playlist stored locally (no account required).
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: u64,
-    pub name: String,
-    pub tracks: Vec<Arc<SavedTrack>>,
+    pub name: Text,
+    #[serde(deserialize_with = "read_tracks")]
+    pub tracks: Tracks,
 }
 
 /// What a search has found, by the tabs that show it.
@@ -502,14 +621,9 @@ pub struct SearchResults {
 
 /// How long an episode goes on, in seconds. The service also only counts whole
 /// minutes when it says how long all of it is.
-pub fn time_left(seconds: u32) -> String {
+pub fn time_left(seconds: u32) -> Text {
     let minutes = (seconds / 60).max(1);
-    match (minutes / 60, minutes % 60) {
-        (0, 1) => "resta 1 min".into(),
-        (0, minutes) => format!("restam {minutes} min"),
-        (hours, 0) => format!("restam {hours} h"),
-        (hours, minutes) => format!("restam {hours} h {minutes} min"),
-    }
+    (say().time_left)(minutes / 60, minutes % 60)
 }
 
 #[cfg(test)]
@@ -522,7 +636,7 @@ mod tests {
             (5, "resta 1 min"),
             (119, "resta 1 min"),
             (120, "restam 2 min"),
-            (3659, "restam 1 h"),
+            (3659, "resta 1 h"),
             (3660, "restam 1 h 1 min"),
             (8000, "restam 2 h 13 min"),
         ] {

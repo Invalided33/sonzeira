@@ -2,15 +2,17 @@
 //! come with the moment each line is sung. For an episode of a podcast, what
 //! its makers have written about it takes their place.
 
-use crate::models::{Kind, SavedTrack};
-use crate::youtube::{Innertube, normalize, phrase};
+use crate::answer::{Answer, At};
+use crate::models::{Kind, SavedTrack, places};
+use crate::youtube::{Innertube, normalize_into, phrase};
 use anyhow::{Context, Result};
 use reqwest::{RequestBuilder, Response, StatusCode, header};
-use serde::Deserialize;
+use smol_str::format_smolstr;
 use std::path::Path;
 use std::time::Duration;
 
-const API: &str = "https://lrclib.net/api";
+const EXACT: &str = "https://lrclib.net/api/get";
+const SEARCH: &str = "https://lrclib.net/api/search";
 /// The service asks clients to name themselves and accepts a generic name.
 const CLIENT: &str = "lyrics-client/1.0";
 
@@ -20,64 +22,100 @@ const MAX_DRIFT: f64 = 3.0;
 /// A shorter silence is only a breath between two lines.
 const BREAK: Duration = Duration::from_secs(4);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Line {
-    pub start: Duration,
-    /// Empty while nobody sings.
-    pub text: String,
+/// One line, by its place in the text.
+#[derive(Debug, PartialEq, Eq)]
+struct Line {
+    /// When it is sung, if the text says that.
+    start: Duration,
+    from: usize,
+    to: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl Line {
+    /// `words` are a part of the text.
+    fn of(text: &str, start: Duration, words: &str) -> Self {
+        let from = words.as_ptr().addr() - text.as_ptr().addr();
+        let to = from + words.len();
+        Self { start, from, to }
+    }
+}
+
+/// A text, as it came, and its lines.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Lines {
+    text: String,
+    lines: Vec<Line>,
+}
+
+impl Lines {
+    /// When a line is sung, and its words.
+    pub fn get(&self, line: usize) -> Option<(Duration, &str)> {
+        let line = self.lines.get(line)?;
+        Some((line.start, &self.text[line.from..line.to]))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Duration, &str)> {
+        (0..self.lines.len()).filter_map(|line| self.get(line))
+    }
+
+    /// The line being sung, or `None` before the first one.
+    pub fn at(&self, position: Duration) -> Option<usize> {
+        self.lines
+            .partition_point(|line| line.start <= position)
+            .checked_sub(1)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Lyrics {
-    /// In the order they are sung.
-    Synced(Vec<Line>),
+    /// In the order they are sung. One is empty while nobody sings.
+    Synced(Lines),
     /// The words alone. Empty lines separate the verses.
-    Plain(Vec<String>),
+    Plain(Lines),
     Instrumental,
 }
 
 impl Lyrics {
     /// Read LRC, with `[mm:ss.xx] words` on each line, or plain text.
-    pub fn parse(text: &str) -> Self {
-        let mut lines: Vec<_> = text.lines().filter_map(timed_line).collect();
+    pub fn parse(text: String) -> Self {
+        let mut lines = Vec::with_capacity(text.lines().count());
+        let timed = text.lines().filter_map(timed_line);
+        lines.extend(timed.map(|(start, words)| Line::of(&text, start, words)));
         if lines.is_empty() {
             return Self::plain(text);
         }
         lines.sort_by_key(|line| line.start);
-        let starts: Vec<_> = lines.iter().map(|line| line.start).collect();
-        let mut next = starts.iter().skip(1);
-        lines.retain(|line| {
-            let next = next.next();
-            !line.text.is_empty() || next.is_some_and(|next| *next - line.start >= BREAK)
-        });
-        Self::Synced(lines)
-    }
-
-    fn plain(text: &str) -> Self {
-        let text = text.trim();
-        if text.is_empty() {
-            Self::Instrumental
-        } else {
-            Self::Plain(text.lines().map(|line| line.trim().to_owned()).collect())
+        let mut kept = 0;
+        for i in 0..lines.len() {
+            let line = &lines[i];
+            let next = lines.get(i + 1).map(|next| next.start);
+            if line.from < line.to || next.is_some_and(|next| next - line.start >= BREAK) {
+                lines.swap(kept, i);
+                kept += 1;
+            }
         }
+        lines.truncate(kept);
+        Self::Synced(Lines { text, lines })
+    }
+
+    /// The words as they are, even if there are times among them.
+    pub fn plain(text: String) -> Self {
+        let words = text.trim();
+        if words.is_empty() {
+            return Self::Instrumental;
+        }
+        let mut lines = Vec::with_capacity(words.lines().count());
+        let words = words.lines().map(str::trim);
+        lines.extend(words.map(|words| Line::of(&text, Duration::ZERO, words)));
+        Self::Plain(Lines { text, lines })
     }
 }
 
-/// The line being sung, or `None` before the first one.
-pub fn line_at(lines: &[Line], position: Duration) -> Option<usize> {
-    lines
-        .partition_point(|line| line.start <= position)
-        .checked_sub(1)
-}
-
-fn timed_line(line: &str) -> Option<Line> {
-    let (stamp, text) = line.trim().strip_prefix('[')?.split_once(']')?;
+fn timed_line(line: &str) -> Option<(Duration, &str)> {
+    let (stamp, words) = line.trim().strip_prefix('[')?.split_once(']')?;
     let (minutes, seconds) = stamp.split_once(':')?;
     let seconds = f64::from(minutes.parse::<u32>().ok()?) * 60.0 + seconds.parse::<f64>().ok()?;
-    Some(Line {
-        start: Duration::try_from_secs_f64(seconds).ok()?,
-        text: text.trim().to_owned(),
-    })
+    Some((Duration::try_from_secs_f64(seconds).ok()?, words.trim()))
 }
 
 /// The lyrics of a song, or `None` if the service does not know it.
@@ -101,84 +139,97 @@ pub async fn load(
     if let Some(file) = &file
         && let Ok(text) = tokio::fs::read_to_string(file).await
     {
-        return Ok(Some(read(&text)));
+        return Ok(Some(read(text)));
     }
     let text = match (track.kind, &track.youtube_id) {
         (Kind::Episode, Some(video)) => yt.about(video).await?,
         _ => fetch(http, track, length).await?,
     };
-    let Some(text) = text else {
+    let Some(mut text) = text else {
         return Ok(None);
     };
-    if let Some(file) = &file
-        && let Err(e) = tokio::fs::write(file, &text).await
-    {
-        log::warn!("keep lyrics in {}: {e}", file.display());
+    if let Some(file) = file {
+        // The disk can take its time. It gives the text back afterwards.
+        let write = move || {
+            if let Err(e) = std::fs::write(&file, &text) {
+                log::warn!("keep lyrics in {}: {e}", file.display());
+            }
+            text
+        };
+        text = tokio::task::spawn_blocking(write).await?;
     }
-    Ok(Some(read(&text)))
+    Ok(Some(read(text)))
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct Record {
-    track_name: String,
-    artist_name: String,
+/// What the service has about a recording, where its answer says it.
+#[derive(Clone, Copy)]
+struct Record<'a> {
+    title: &'a str,
+    artist: &'a str,
     duration: Option<f64>,
     instrumental: bool,
-    plain_lyrics: Option<String>,
-    synced_lyrics: Option<String>,
+    plain: Option<&'a str>,
+    synced: Option<&'a str>,
 }
 
-impl Record {
+impl<'a> Record<'a> {
+    fn read(record: At<'a>) -> Self {
+        let text = |name| record.get(name).and_then(At::text);
+        Self {
+            title: text("trackName").unwrap_or_default(),
+            artist: text("artistName").unwrap_or_default(),
+            duration: record.get("duration").and_then(At::decimal),
+            instrumental: record.get("instrumental").and_then(At::truth) == Some(true),
+            plain: text("plainLyrics"),
+            synced: text("syncedLyrics"),
+        }
+    }
+
     /// LRC only if its times fit, otherwise the words alone.
-    fn text(self, in_step: bool) -> Option<String> {
-        self.synced_lyrics
+    fn text(self, in_step: bool) -> Option<&'a str> {
+        self.synced
             .filter(|_| in_step)
-            .or(self.plain_lyrics)
+            .or(self.plain)
             .filter(|text| !text.trim().is_empty())
-            .or_else(|| self.instrumental.then(String::new))
+            .or(self.instrumental.then_some(""))
     }
 }
 
 async fn fetch(http: &reqwest::Client, track: &SavedTrack, length: u32) -> Result<Option<String>> {
-    let duration = length.to_string();
+    let duration = format_smolstr!("{length}");
     // Matches the names as a whole and the length to within two seconds.
-    let mut query = vec![
-        ("track_name", track.title.as_str()),
-        ("artist_name", track.artist.as_str()),
-        ("duration", duration.as_str()),
+    let query = [
+        ("track_name", &*track.title),
+        ("artist_name", &*track.artist),
+        ("duration", &*duration),
+        ("album_name", &*track.album),
     ];
-    if !track.album.is_empty() {
-        query.push(("album_name", track.album.as_str()));
-    }
-    let exact: Option<Record> = get(http, "get", &query).await?;
-    if let Some(record) = &exact
-        && (record.instrumental || record.synced_lyrics.is_some())
+    let query = &query[..if track.album.is_empty() { 3 } else { 4 }];
+    let exact = get(http, EXACT, query).await?;
+    let exact = exact.as_ref().map(|record| Record::read(record.root()));
+    if let Some(record) = exact
+        && (record.instrumental || record.synced.is_some())
     {
-        return Ok(exact.and_then(|record| record.text(true)));
+        return Ok(record.text(true).map(String::from));
     }
     // YouTube adds credits to its titles and joins several artists into one
     // name. Look for the song under its bare title and first artist.
-    let (title, artist) = (
-        bare_title(&track.title, &track.artist),
-        first(&track.artist),
-    );
-    let query = [("track_name", title.as_str()), ("artist_name", &artist)];
-    let mut records: Vec<Record> = get(http, "search", &query).await?.unwrap_or_default();
-    records.extend(exact);
-    Ok(pick(records, track, length))
+    let mut song = Name::default();
+    song.read(&track.title, &track.artist);
+    let query = [("track_name", &*song.bare), ("artist_name", &song.first)];
+    let found = get(http, SEARCH, &query).await?;
+    let found = found.iter().flat_map(|found| found.root().items().iter());
+    let records = found.map(Record::read).chain(exact);
+    Ok(pick(records, &song, length).map(String::from))
 }
 
-async fn get<T: serde::de::DeserializeOwned>(
-    http: &reqwest::Client,
-    endpoint: &str,
-    query: &[(&str, &str)],
-) -> Result<Option<T>> {
-    let request = http
-        .get(format!("{API}/{endpoint}"))
-        .header(header::USER_AGENT, CLIENT)
-        .query(query)
-        .timeout(Duration::from_secs(12));
+async fn get(http: &reqwest::Client, url: &str, query: &[(&str, &str)]) -> Result<Option<Answer>> {
+    let request = || {
+        http.get(url)
+            .header(header::USER_AGENT, CLIENT)
+            .query(query)
+            .timeout(Duration::from_secs(12))
+    };
     let response = send(request).await.context("request lyrics")?;
     // The service also rejects what it cannot look up, like a length of zero.
     if matches!(
@@ -187,71 +238,77 @@ async fn get<T: serde::de::DeserializeOwned>(
     ) {
         return Ok(None);
     }
-    let record = response.error_for_status().context("lyrics service")?;
-    Ok(Some(record.json().await.context("decode lyrics")?))
+    let response = response.error_for_status().context("lyrics service")?;
+    let answer = response.bytes().await.context("receive lyrics")?;
+    Ok(Some(Answer::read(answer).context("decode lyrics")?))
 }
 
 /// The service limits how often an address may ask, and a mobile network puts
 /// many people behind the same one. Wait for the next turn, but only once.
-async fn send(request: RequestBuilder) -> Result<Response> {
-    let again = request.try_clone();
-    let response = request.send().await?;
-    let Some(again) = again.filter(|_| response.status() == StatusCode::TOO_MANY_REQUESTS) else {
+async fn send(request: impl Fn() -> RequestBuilder) -> Result<Response> {
+    let response = request().send().await?;
+    if response.status() != StatusCode::TOO_MANY_REQUESTS {
         return Ok(response);
-    };
+    }
     let wait = response
         .headers()
         .get(header::RETRY_AFTER)
         .and_then(|seconds| seconds.to_str().ok()?.parse().ok())
         .unwrap_or(2);
     tokio::time::sleep(Duration::from_secs(wait.min(10))).await;
-    Ok(again.send().await?)
+    Ok(request().send().await?)
 }
 
 /// Prefer lyrics that keep in step with the audio, then the closest title.
-fn pick(records: Vec<Record>, track: &SavedTrack, length: u32) -> Option<String> {
-    let title = normalize(&track.title);
-    let artist = first(&track.artist);
-    let bare = bare_title(&track.title, &track.artist);
-    records
-        .into_iter()
-        .filter(|r| {
-            phrase(&normalize(&r.artist_name), &artist)
-                && bare_title(&r.track_name, &r.artist_name) == bare
-        })
-        .filter_map(|r| {
-            let drift = (r.duration? - f64::from(length)).abs();
-            let in_step = drift <= MAX_DRIFT;
-            let rank = (
-                !(in_step && r.synced_lyrics.is_some()),
-                normalize(&r.track_name) != title,
-                (drift * 100.0) as u32,
-            );
-            Some((rank, r.text(in_step)?))
-        })
-        .min_by_key(|(rank, _)| *rank)
-        .map(|(_, text)| text)
+fn pick<'a>(
+    records: impl Iterator<Item = Record<'a>>,
+    song: &Name,
+    length: u32,
+) -> Option<&'a str> {
+    let mut name = Name::default();
+    let fitting = records.filter_map(|record| {
+        name.read(record.title, record.artist);
+        if !phrase(&name.artists, &song.first) || name.bare != song.bare {
+            return None;
+        }
+        let drift = (record.duration? - f64::from(length)).abs();
+        let in_step = drift <= MAX_DRIFT;
+        let rank = (
+            !(in_step && record.synced.is_some()),
+            name.title != song.title,
+            (drift * 100.0) as u32,
+        );
+        Some((rank, record.text(in_step)?))
+    });
+    fitting.min_by_key(|(rank, _)| *rank).map(|(_, text)| text)
 }
 
-/// The first of several artists. A duo is found by the name of either.
-fn first(artists: &str) -> String {
-    let first = artists.split([',', '&', '/']).next().unwrap_or_default();
-    let mut first = normalize(first);
-    let end = [" e ", " and ", " feat ", " ft ", " x "]
-        .iter()
-        .filter_map(|joint| first.find(joint))
-        .min();
-    first.truncate(end.unwrap_or(first.len()));
-    first
+/// What a song goes by, in words to compare. The next name to read takes the
+/// memory of the last one.
+#[derive(Default)]
+struct Name {
+    title: String,
+    /// Without versions, credits and the artist, as in
+    /// "Artist - Title (Official Video) [feat. Guest]".
+    bare: String,
+    artists: String,
+    /// The first of several artists. A duo is found by the name of either.
+    first: String,
+    draft: String,
+    part: String,
 }
 
-/// The title without versions, credits and the artist, as in
-/// "Artist - Title (Official Video) [feat. Guest]".
-fn bare_title(title: &str, artist: &str) -> String {
-    let mut depth = 0u32;
-    let outside: String = title
-        .chars()
-        .filter(|c| match c {
+impl Name {
+    fn read(&mut self, title: &str, artists: &str) {
+        normalize_into(title.chars(), &mut self.title);
+        normalize_into(artists.chars(), &mut self.artists);
+        let first = artists.split([',', '&', '/']).next();
+        normalize_into(first.unwrap_or_default().chars(), &mut self.first);
+        cut(&mut self.first, &[" e ", " and ", " feat ", " ft ", " x "]);
+
+        let mut depth = 0u32;
+        self.draft.clear();
+        self.draft.extend(title.chars().filter(|c| match c {
             '(' | '[' => {
                 depth += 1;
                 false
@@ -261,64 +318,69 @@ fn bare_title(title: &str, artist: &str) -> String {
                 false
             }
             _ => depth == 0,
-        })
-        .collect();
-    let mut parts: Vec<_> = outside
-        .to_lowercase()
-        .replace('|', " - ")
-        .replace(" part. ", " feat ")
-        .split(" - ")
-        .map(normalize)
-        .filter(|part| !part.is_empty())
-        .collect();
-    let mut title = match parts.as_slice() {
-        [] => normalize(title),
-        [credit, _, ..] if credit.starts_with(&first(artist)) => parts.swap_remove(1),
-        _ => parts.swap_remove(0),
-    };
-    let end = [" feat ", " ft "]
-        .iter()
-        .filter_map(|credit| title.find(credit))
-        .min();
-    title.truncate(end.unwrap_or(title.len()));
-    title
+        }));
+        self.bare.clear();
+        for part in self.draft.split('|').flat_map(|part| part.split(" - ")) {
+            // "Part 2" is something else.
+            let guest = places(part, " part. ").next().unwrap_or(part.len());
+            normalize_into(part[..guest].chars(), &mut self.part);
+            if self.part.is_empty() {
+                continue;
+            }
+            let after_artist = !self.bare.is_empty();
+            std::mem::swap(&mut self.bare, &mut self.part);
+            if after_artist || !self.bare.starts_with(&self.first) {
+                break;
+            }
+        }
+        if self.bare.is_empty() {
+            self.bare.push_str(&self.title);
+        }
+        cut(&mut self.bare, &[" feat ", " ft "]);
+    }
+}
+
+/// Leave out these words and what follows them.
+fn cut(text: &mut String, words: &[&str]) {
+    let end = words.iter().filter_map(|words| text.find(words)).min();
+    text.truncate(end.unwrap_or(text.len()));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::DzTrack;
+    use serde_json::{Value, json};
 
-    fn track(artist: &str, title: &str) -> SavedTrack {
-        SavedTrack {
-            title: title.into(),
-            artist: artist.into(),
-            ..DzTrack::default().into()
-        }
+    fn name(artist: &str, title: &str) -> Name {
+        let mut name = Name::default();
+        // Nothing may be left of what was there before.
+        name.read("Another (Live) - Title", "Some, Body");
+        name.read(title, artist);
+        name
     }
 
-    fn record(artist: &str, title: &str, duration: f64, synced: bool) -> Record {
+    fn record(artist: &str, title: &str, duration: f64, synced: bool) -> Value {
         let words = format!("{title} {duration}");
-        Record {
-            track_name: title.into(),
-            artist_name: artist.into(),
-            duration: Some(duration),
-            synced_lyrics: synced.then(|| format!("[00:01.00] {words}")),
-            plain_lyrics: Some(words),
-            ..Default::default()
-        }
+        json!({
+            "trackName": title,
+            "artistName": artist,
+            "duration": duration,
+            "instrumental": false,
+            "syncedLyrics": synced.then(|| format!("[00:01.00] {words}")),
+            "plainLyrics": words,
+        })
     }
 
     #[test]
     fn follows_the_song_and_marks_only_long_breaks() {
         let text = "[ar:Artist]\n[00:10.50] First\n[00:12.00] \n[00:13.00] Second\n\
                     [00:20.00]\n[01:02.03] Third\n[01:10.00] \n";
-        let Lyrics::Synced(lines) = Lyrics::parse(text) else {
+        let Lyrics::Synced(lines) = Lyrics::parse(text.into()) else {
             panic!("expected timed lyrics");
         };
-        let words: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+        let words: Vec<_> = lines.iter().map(|(_, words)| words).collect();
         assert_eq!(words, ["First", "Second", "", "Third"]);
-        let at = |ms| line_at(&lines, Duration::from_millis(ms));
+        let at = |ms| lines.at(Duration::from_millis(ms));
         assert_eq!(at(0), None);
         assert_eq!(at(10_499), None);
         assert_eq!(at(10_500), Some(0));
@@ -329,11 +391,15 @@ mod tests {
 
     #[test]
     fn text_without_times_is_shown_as_it_is() {
-        assert_eq!(
-            Lyrics::parse("One\n\n Two [live]\n"),
-            Lyrics::Plain(vec!["One".into(), "".into(), "Two [live]".into()])
-        );
-        assert_eq!(Lyrics::parse(" \n"), Lyrics::Instrumental);
+        let words = |lyrics| match lyrics {
+            Lyrics::Plain(lines) => lines.iter().map(|(_, words)| words.to_owned()).collect(),
+            _ => Vec::new(),
+        };
+        let plain = Lyrics::parse("\n One\r\n\n Two [live] \n".into());
+        assert_eq!(words(plain), ["One", "", "Two [live]"]);
+        let notes = Lyrics::plain("[00:12] Começo".into());
+        assert_eq!(words(notes), ["[00:12] Começo"]);
+        assert_eq!(Lyrics::parse(" \n".into()), Lyrics::Instrumental);
     }
 
     #[test]
@@ -343,48 +409,49 @@ mod tests {
             ("The Kid LAROI, Justin Bieber", "The Kid LAROI - Stay [HD]"),
             ("The Kid LAROI & Justin Bieber", "Stay feat. Justin Bieber"),
         ] {
-            assert_eq!(first(artist), "the kid laroi");
-            assert_eq!(bare_title(title, artist), "stay", "{title}");
+            let name = name(artist, title);
+            assert_eq!((&*name.first, &*name.bare), ("the kid laroi", "stay"));
         }
-        assert_eq!(bare_title("(Intro)", "Artist"), "intro");
-        assert_eq!(
-            bare_title("Killer Queen - Remastered 2011", "Queen"),
-            "killer queen"
-        );
+        let bare = |title, artist| name(artist, title).bare;
+        assert_eq!(bare("(Intro)", "Artist"), "intro");
+        let version = "Killer Queen - Remastered 2011";
+        assert_eq!(bare(version, "Queen"), "killer queen");
         let live = "Jorge & Mateus, @Convidado - Seu Astral | Ao Vivo Em Goiânia";
-        assert_eq!(bare_title(live, "Jorge & Mateus"), "seu astral");
+        assert_eq!(bare(live, "Jorge & Mateus"), "seu astral");
         let guest = "Amor a Três Part. Belo | DVD Londres Ao Vivo";
-        assert_eq!(bare_title(guest, "Príncipe"), "amor a tres");
-        assert_eq!(bare_title("Money, Part 2", "Artist"), "money part 2");
-        assert_eq!(first("Jorge & Mateus"), "jorge");
-        assert_eq!(first("Danilo e Davi"), "danilo");
+        assert_eq!(bare(guest, "Príncipe"), "amor a tres");
+        assert_eq!(bare("Money, Part 2", "Artist"), "money part 2");
+        // It is all there is.
+        assert_eq!(bare("Artist - ", "Artist"), "artist");
+        assert_eq!(bare("ΕΛΛΑΣ", ""), bare("Ελλάς", ""));
+        assert_eq!(name("Jorge & Mateus", "").first, "jorge");
+        assert_eq!(name("Danilo e Davi", "").first, "danilo");
     }
 
     #[test]
     fn times_are_only_used_for_a_recording_of_the_same_length() {
-        let records = || {
-            vec![
-                record("Someone Else", "Stay", 141.0, true),
-                record("The Kid LAROI", "Stay With Me", 141.0, true),
-                record("The Kid LAROI, Justin Bieber", "Stay (Remix)", 142.0, true),
-                record("The Kid LAROI & Justin Bieber", "STAY", 143.0, true),
-                record("The Kid LAROI", "Stay", 141.0, false),
-            ]
-        };
-        let song = track("The Kid LAROI e Justin Bieber", "STAY");
+        let answer = Answer::from(json!([
+            record("Someone Else", "Stay", 141.0, true),
+            record("The Kid LAROI", "Stay With Me", 141.0, true),
+            record("The Kid LAROI, Justin Bieber", "Stay (Remix)", 142.0, true),
+            record("The Kid LAROI & Justin Bieber", "STAY", 143.0, true),
+            record("The Kid LAROI", "Stay", 141.0, false),
+        ]));
+        let records = || answer.root().items().iter().map(Record::read);
+        let song = name("The Kid LAROI e Justin Bieber", "STAY");
         let found = |length| pick(records(), &song, length).unwrap();
         // The title decides between two versions that both fit.
         assert_eq!(found(141), "[00:01.00] STAY 143");
         // Another cut of the song has the words, but not the times.
         assert_eq!(found(180), "STAY 143");
-        assert_eq!(pick(records(), &track("Loi", "Stay"), 141), None);
-        let instrumental = Record {
-            plain_lyrics: None,
-            instrumental: true,
-            ..record("Artist", "Song", 60.0, false)
-        };
-        let found = pick(vec![instrumental], &track("Artist", "Song"), 60).unwrap();
-        assert_eq!(Lyrics::parse(&found), Lyrics::Instrumental);
+        assert_eq!(pick(records(), &name("Loi", "Stay"), 141), None);
+        let mut instrumental = record("Artist", "Song", 60.0, false);
+        instrumental["plainLyrics"] = Value::Null;
+        instrumental["instrumental"] = true.into();
+        let instrumental = Answer::from(instrumental);
+        let record = Record::read(instrumental.root());
+        let found = pick([record].into_iter(), &name("Artist", "Song"), 60).unwrap();
+        assert_eq!(Lyrics::parse(found.into()), Lyrics::Instrumental);
     }
 
     #[tokio::test]
@@ -402,7 +469,8 @@ mod tests {
             }
         });
         let http = crate::http::client().unwrap();
-        assert_eq!(send(http.get(url)).await.unwrap().status(), StatusCode::OK);
+        let answer = send(|| http.get(&url)).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
         answers.await.unwrap();
     }
 
@@ -413,8 +481,12 @@ mod tests {
         let audio = dir.join("7.webm");
         std::fs::write(&audio, "audio").unwrap();
         std::fs::write(audio.with_extension("lrc"), "[00:01.00] Offline").unwrap();
-        let mut song = track("Artist", "Song");
-        song.local_path = Some(audio.to_string_lossy().into_owned());
+        let song = SavedTrack {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            local_path: Some(audio.to_str().unwrap().into()),
+            ..Default::default()
+        };
         // No request may leave.
         let http = crate::http::nowhere().unwrap();
         let yt = Innertube::new(http.clone());
@@ -424,12 +496,10 @@ mod tests {
         let deleted = load(&http, &yt, &song, song.file(), 60).await;
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(deleted.is_err());
-        assert_eq!(
-            found.unwrap(),
-            Some(Lyrics::Synced(vec![Line {
-                start: Duration::from_secs(1),
-                text: "Offline".into()
-            }]))
-        );
+        let Some(Lyrics::Synced(lines)) = found.unwrap() else {
+            panic!("expected timed lyrics");
+        };
+        let line = (Duration::from_secs(1), "Offline");
+        assert!(lines.iter().eq([line]));
     }
 }

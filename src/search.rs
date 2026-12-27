@@ -9,10 +9,10 @@
 //! Without an answer from there, Deezer has songs and albums.
 
 use crate::deezer::Deezer;
-use crate::models::{Follow, Item, Kind, Layout, SavedTrack, SearchResults, Shelf};
+use crate::language::say;
+use crate::models::{Follow, Item, Kind, Layout, SavedTrack, SearchResults, Shelf, Text};
 use crate::youtube::{Innertube, SearchKind};
 use anyhow::Result;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Fails only if neither service has an answer.
@@ -22,8 +22,8 @@ pub async fn search(dz: &Deezer, yt: &Innertube, query: &str) -> Result<SearchRe
         songs(dz, yt, query),
         list(SearchKind::Artists, "", Layout::Rows),
         list(SearchKind::Albums, "", Layout::Grid),
-        list(SearchKind::Podcasts, "Podcasts", Layout::Sideways),
-        list(SearchKind::Episodes, "Episódios", Layout::Rows),
+        list(SearchKind::Podcasts, say().podcasts, Layout::Sideways),
+        list(SearchKind::Episodes, say().episodes, Layout::Rows),
     );
     let mut found = found?;
     found.artists = artists;
@@ -34,12 +34,19 @@ pub async fn search(dz: &Deezer, yt: &Innertube, query: &str) -> Result<SearchRe
     let videos = std::mem::take(&mut found.podcasts);
     let mut videos = videos.into_iter().flat_map(|shelf| shelf.items).peekable();
     if episodes.is_empty() && videos.peek().is_some() {
-        episodes.push(Shelf::of_tracks("Episódios", Vec::new(), Follow::Radio));
+        episodes.push(Shelf::of_tracks(say().episodes, Vec::new(), Follow::Radio));
     }
     if let Some(shelf) = episodes.last_mut() {
-        let known: HashSet<_> = shelf.tracks().map(|track| track.id).collect();
-        let is_new = |item: &Item| matches!(item, Item::Track(t, _) if !known.contains(&t.id));
-        shelf.items.extend(videos.filter(is_new));
+        let known = shelf.items.len();
+        for item in videos {
+            // The lists are short enough to look through them.
+            let mut listed = shelf.items[..known].iter().filter_map(Item::track);
+            if let Item::Track(track, _) = &item
+                && listed.all(|other| other.id != track.id)
+            {
+                shelf.items.push(item);
+            }
+        }
     }
     found.podcasts = shows.into_iter().chain(episodes).collect();
     Ok(found)
@@ -109,7 +116,7 @@ async fn recordings(yt: &Innertube, query: &str) -> Result<Vec<Arc<SavedTrack>>>
 }
 
 /// Both lists have the best match first.
-fn take_turns(songs: Vec<String>, videos: Vec<String>) -> Vec<String> {
+fn take_turns(songs: Vec<Text>, videos: Vec<Text>) -> Vec<Text> {
     let mut ids = Vec::with_capacity(songs.len() + videos.len());
     let mut add = |id| {
         // The lists are short enough to look through them.
@@ -134,7 +141,7 @@ mod tests {
 
     #[test]
     fn songs_and_videos_take_turns_and_appear_once() {
-        let ids = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let ids = |text: &str| text.split(' ').map(Text::from).collect::<Vec<_>>();
         assert_eq!(take_turns(ids("a b"), ids("c a d e")), ids("a c b d e"));
         assert_eq!(take_turns(Vec::new(), ids("c a")), ids("c a"));
     }

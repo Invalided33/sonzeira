@@ -1,0 +1,9 @@
+<resources>
+    <!-- What Android shows while the window of the app is not there. The other
+         texts of the app are in src/language. -->
+    <string name="updates">Updates</string>
+    <string name="update_allow">Turn on this option so that Sonzeira can update itself.</string>
+    <string name="update_allow_and_return">Turn on this option and go back to Sonzeira to continue.</string>
+    <string name="update_done">Update installed</string>
+    <string name="update_open">Tap to go back to the app.</string>
+</resources>

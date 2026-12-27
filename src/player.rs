@@ -21,6 +21,7 @@ use focus::Focus;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
+use tokio::runtime::Handle;
 
 /// Until the listener chooses another one. The phone's volume keys are the only
 /// control on its screen.
@@ -51,7 +52,7 @@ impl Drop for Decoder {
 /// of one second and sleeps until half of it has been played, which wakes the
 /// processor twice a second and not at all during a pause. Replacing the
 /// consumer on seek/skip ends it and discards any old predecoded audio.
-fn decode(mut audio: Audio) -> Result<Pcm> {
+fn decode(mut audio: Audio, threads: &Handle) -> Result<Pcm> {
     let rate = output::rate(audio.rate());
     let mut resampler = (audio.rate() != rate).then(|| Resampler::new(audio.rate(), rate));
     let (mut queue, frames) = rtrb::RingBuffer::new(rate as usize);
@@ -64,26 +65,25 @@ fn decode(mut audio: Audio) -> Result<Pcm> {
         }
         frames.is_empty()
     };
-    let thread = thread::Builder::new()
-        .name("esound-decode".into())
-        .spawn(move || {
-            while let Some(frames) = audio.read() {
-                let frames = match &mut resampler {
-                    Some(resampler) => resampler.process(frames),
-                    None => frames,
-                };
-                if !push(frames) {
-                    return;
-                }
+    let (started, start) = mpsc::channel();
+    threads.spawn_blocking(move || {
+        let _ = started.send(thread::current());
+        while let Some(frames) = audio.read() {
+            let frames = match &mut resampler {
+                Some(resampler) => resampler.process(frames),
+                None => frames,
+            };
+            if !push(frames) {
+                return;
             }
-            if let Some(mut resampler) = resampler {
-                push(resampler.finish());
-            }
-        })
-        .context("start decoder")?;
+        }
+        if let Some(mut resampler) = resampler {
+            push(resampler.finish());
+        }
+    });
     Ok(Pcm {
         frames,
-        decoder: Decoder(thread.thread().clone()),
+        decoder: Decoder(start.recv().context("start decoder")?),
         rate,
     })
 }
@@ -101,6 +101,9 @@ struct Shared {
     last_volume: f32,
     /// Position in the track, in frames of the current rate.
     frames_played: u64,
+    /// How much audio the output holds at most. Whenever some of that is played,
+    /// it asks for more.
+    held: Duration,
     rate: u32,
     /// Frames of silence since audio last ran out.
     starved: u64,
@@ -147,10 +150,11 @@ impl Shared {
 pub struct PlayerRemote {
     shared: Arc<Mutex<Shared>>,
     output: mpsc::Sender<Command>,
+    threads: Handle,
 }
 
 impl PlayerRemote {
-    fn new(output: mpsc::Sender<Command>) -> Self {
+    fn new(output: mpsc::Sender<Command>, threads: Handle) -> Self {
         let shared = Shared {
             pcm: None,
             buffer: None,
@@ -160,6 +164,7 @@ impl PlayerRemote {
             volume: VOLUME,
             last_volume: VOLUME,
             frames_played: 0,
+            held: Duration::ZERO,
             rate: 48_000,
             starved: 0,
             finished: false,
@@ -168,13 +173,17 @@ impl PlayerRemote {
         Self {
             shared: Arc::new(Mutex::new(shared)),
             output,
+            threads,
         }
     }
 
     /// Plays without an output, which nobody can hear.
     #[cfg(test)]
     pub(crate) fn silent() -> Self {
-        Self::new(mpsc::channel().0)
+        use tokio::runtime::Runtime;
+        static THREADS: std::sync::LazyLock<Runtime> =
+            std::sync::LazyLock::new(|| Runtime::new().unwrap());
+        Self::new(mpsc::channel().0, THREADS.handle().clone())
     }
 
     pub fn is_paused(&self) -> bool {
@@ -184,6 +193,11 @@ impl PlayerRemote {
     pub fn position(&self) -> Duration {
         let s = self.shared.lock().unwrap();
         Duration::from_secs_f64(s.frames_played as f64 / f64::from(s.rate))
+    }
+
+    /// The position may be ahead of what is heard by so much.
+    pub fn held(&self) -> Duration {
+        self.shared.lock().unwrap().held
     }
 
     pub fn pause(&self) {
@@ -229,6 +243,7 @@ impl PlayerRemote {
     /// been downloaded, so keep it outside the engine's short publication lock.
     /// Transport commands can then supersede this request.
     pub(crate) fn prepare_source(
+        &self,
         track: &SavedTrack,
         buffer: GrowingBuffer,
         start: Duration,
@@ -237,7 +252,7 @@ impl PlayerRemote {
         // Not every file tells its length.
         let catalog = Duration::from_secs(track.duration.into());
         let total = audio.duration().or((!catalog.is_zero()).then_some(catalog));
-        let pcm = decode(audio)?;
+        let pcm = decode(audio, &self.threads)?;
         Ok(PreparedSource {
             pcm,
             buffer,
@@ -275,34 +290,30 @@ impl PlayerRemote {
             (buffer, reader, s.version)
         };
         let remote = self.clone();
-        let result = thread::Builder::new()
-            .name("esound-seek".into())
-            .spawn(move || {
-                let started = std::time::Instant::now();
-                let pcm = Audio::open_at(reader, pos, output::rate).and_then(decode);
-                {
-                    let mut s = remote.shared.lock().unwrap();
-                    if version != s.version {
-                        return;
-                    }
-                    match pcm {
-                        Ok(pcm) => {
-                            log::info!("seek to {pos:?} ready in {:?}", started.elapsed());
-                            s.move_to(pos, Some(pcm));
-                        }
-                        Err(e) => {
-                            // The UI offers to continue from here.
-                            buffer.fail(format!("seek to {pos:?}: {e:#}"));
-                            s.move_to(pos, None);
-                        }
-                    }
-                    let _ = remote.output.send(Command::Sync);
+        self.threads.spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let audio = Audio::open_at(reader, pos, output::rate);
+            let pcm = audio.and_then(|audio| decode(audio, &remote.threads));
+            {
+                let mut s = remote.shared.lock().unwrap();
+                if version != s.version {
+                    return;
                 }
-                media_session::refresh_position();
-            });
-        if let Err(e) = result {
-            log::warn!("start seek: {e}");
-        }
+                match pcm {
+                    Ok(pcm) => {
+                        log::info!("seek to {pos:?} ready in {:?}", started.elapsed());
+                        s.move_to(pos, Some(pcm));
+                    }
+                    Err(e) => {
+                        // The UI offers to continue from here.
+                        buffer.fail(format!("seek to {pos:?}: {e:#}"));
+                        s.move_to(pos, None);
+                    }
+                }
+                let _ = remote.output.send(Command::Sync);
+            }
+            media_session::refresh_position();
+        });
     }
 
     /// Play into the output's buffer. `held` is how much of what it got before
@@ -340,10 +351,11 @@ impl PlayerRemote {
         s.last_volume = s.volume;
         silence.fill([0.0; 2]);
         s.frames_played += audio.len() as u64;
+        // A broken clock must not make a wait endless.
+        s.held = held.min(Duration::from_secs(2));
         // Closing the output cuts off what it still holds, so wait until that
-        // is only silence. A broken clock must not make the wait endless.
-        let held = held.min(Duration::from_secs(2)).as_secs_f64() * f64::from(rate);
-        let ended = over && s.starved as f64 >= held;
+        // is only silence.
+        let ended = over && s.starved as f64 >= s.held.as_secs_f64() * f64::from(rate);
         s.starved = if silence.is_empty() {
             0
         } else {
@@ -461,10 +473,10 @@ pub struct Player {
 
 impl Player {
     /// `finished` runs when a track ends by itself, even while the UI sleeps.
-    pub fn new(finished: impl Fn() + Send + 'static) -> Result<Self> {
+    pub fn new(threads: Handle, finished: impl Fn() + Send + 'static) -> Result<Self> {
         output::check()?;
         let (output, commands) = mpsc::channel();
-        let remote = PlayerRemote::new(output);
+        let remote = PlayerRemote::new(output, threads);
         let worker = remote.clone();
         thread::Builder::new()
             .name("esound-output".into())
@@ -494,6 +506,9 @@ impl Player {
     }
     pub fn position(&self) -> Duration {
         self.remote.position()
+    }
+    pub fn held(&self) -> Duration {
+        self.remote.held()
     }
     pub fn seek(&self, pos: Duration) {
         self.remote.seek(pos);
@@ -559,7 +574,7 @@ mod tests {
     fn play_from(file: &[u8], start: Duration) -> PlayerRemote {
         let remote = PlayerRemote::silent();
         let buffer = GrowingBuffer::from_vec(file.to_vec());
-        let source = PlayerRemote::prepare_source(&SavedTrack::default(), buffer, start);
+        let source = remote.prepare_source(&SavedTrack::default(), buffer, start);
         remote.install_source(source.unwrap());
         let mut s = remote.shared.lock().unwrap();
         (s.volume, s.last_volume) = (1.0, 1.0);
@@ -675,9 +690,13 @@ mod tests {
     }
 
     #[test]
-    fn a_decoder_ends_with_its_track() {
+    fn a_decoder_ends_with_its_track_and_leaves_its_thread_to_the_next() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        let threads = runtime.as_ref().unwrap().handle();
         let buffer = GrowingBuffer::from_vec(test_webm(10));
-        let pcm = decode(Audio::open(buffer.reader()).unwrap()).unwrap();
+        let start = || decode(Audio::open(buffer.reader()).unwrap(), threads).unwrap();
+        let pcm = start();
+        let first = pcm.decoder.0.id();
         // Wait until it sleeps because its queue is full.
         while pcm.frames.slots() < RATE as usize {
             thread::sleep(Duration::from_millis(1));
@@ -687,6 +706,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while buffer.owners() > 1 {
             assert!(Instant::now() < deadline, "the decoder still waits");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // It takes a moment until it is ready for more.
+        while start().decoder.0.id() != first {
+            assert!(Instant::now() < deadline, "every track has its own thread");
             thread::sleep(Duration::from_millis(1));
         }
     }

@@ -14,7 +14,7 @@
 #![warn(clippy::unnecessary_to_owned)]
 
 use esound_rs::deezer::Deezer;
-use esound_rs::models::{Item, Link, Shelf};
+use esound_rs::models::{Item, Link, Shelf, clock};
 use esound_rs::search::search;
 use esound_rs::youtube::Innertube;
 use std::time::Instant;
@@ -32,7 +32,7 @@ fn list(shelves: &[Shelf]) {
             match item {
                 Item::Track(t, _) => println!(
                     "{:>8} {:?} {} / {} [{}] {}",
-                    t.duration_label(),
+                    clock(t.duration),
                     t.kind,
                     t.title,
                     t.artist,
@@ -73,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
                 println!(
                     "{:3} {:>7} {} / {} [{}] {}",
                     i + 1,
-                    track.duration_label(),
+                    clock(track.duration),
                     track.title,
                     track.artist,
                     track.album,
@@ -93,7 +93,7 @@ async fn main() -> anyhow::Result<()> {
     let chart = dz.chart_tracks().await?;
     println!("chart tracks: {}", chart.len());
     for t in chart.iter().take(3) {
-        println!("  {} — {} [{}]", t.title, t.artist, t.duration_label());
+        println!("  {} — {} [{}]", t.title, t.artist, clock(t.duration));
     }
 
     println!("== search 'daft punk' ==");

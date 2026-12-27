@@ -7,6 +7,7 @@
 
 use crate::models::*;
 use anyhow::{Context, Result};
+use smol_str::format_smolstr;
 use std::sync::Arc;
 
 pub const BASE: &str = "https://api.deezer.com";
@@ -17,11 +18,9 @@ const PAGE: &str = "100";
 /// Deezer sometimes labels a live recording only on its album. Keep the
 /// original spelling of the base title for matching another catalog entry.
 fn live_base(title: &str) -> Option<&str> {
-    let lower = title.to_ascii_lowercase();
     for marker in ["ao vivo", "en vivo", "live", "unplugged"] {
-        for (i, _) in lower.match_indices(marker) {
-            let before = &title[..i];
-            let after = &lower[i + marker.len()..];
+        for i in places(title, marker) {
+            let (before, after) = (&title[..i], &title[i + marker.len()..]);
             if before.ends_with(char::is_alphanumeric) || after.starts_with(char::is_alphanumeric) {
                 continue;
             }
@@ -31,7 +30,7 @@ fn live_base(title: &str) -> Option<&str> {
                 && !after.is_empty()
                 && ![" at ", " from ", " in ", " on "]
                     .iter()
-                    .any(|s| after.starts_with(s))
+                    .any(|words| places(after, words).next() == Some(0))
             {
                 continue;
             }
@@ -75,12 +74,12 @@ fn saved(tracks: DzList<DzTrack>) -> Vec<Arc<SavedTrack>> {
 /// Thin wrapper around a shared [`reqwest::Client`].
 pub struct Deezer {
     http: reqwest::Client,
-    base: String,
+    base: Text,
 }
 
 impl Deezer {
     pub fn new(http: reqwest::Client) -> Self {
-        let base = BASE.into();
+        let base = Text::new_static(BASE);
         Self { http, base }
     }
 
@@ -170,13 +169,13 @@ impl Deezer {
         // The album itself only comes with the first few.
         let count = a.nb_tracks.unwrap_or_default();
         if count > tracks.len() as u64 {
-            let list = [("limit", &*count.to_string())];
+            let list = [("limit", &*format_smolstr!("{count}"))];
             let list = self.get_json(&format!("/album/{id}/tracks"), &list).await;
             let list: DzList<DzTrack> = list.context("the whole album")?;
             tracks = list.data;
         }
         let year = a.release_date.as_deref().and_then(|date| date.get(..4));
-        let year = year.unwrap_or_default().to_owned();
+        let year = Text::from(year.unwrap_or_default());
         let (album_id, card) = (a.id, Card::from(a));
         let track = |t: DzTrack| {
             let alone = t.album.is_none();
@@ -280,6 +279,7 @@ mod tests {
             asked
         });
         let http = crate::http::client().unwrap();
+        let base = base.into();
         let dz = Deezer { http, base };
         let page = dz.album(7).await.unwrap();
         let tracks = || page.shelves[0].tracks();

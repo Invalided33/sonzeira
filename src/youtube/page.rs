@@ -5,9 +5,10 @@
 //! this goes by its word, and nothing by the look of a title or the length of a
 //! recording. What the app has no use for is left out.
 
-use super::{artwork, parse_length, text_of, valid_video_id};
+use super::{artwork, parse_length, valid_video_id};
+use crate::answer::{Answer, At, List};
 use crate::models::*;
-use serde_json::Value;
+use std::fmt;
 use std::sync::Arc;
 
 /// How YouTube Music marks a released song, a music video, and what else the
@@ -21,19 +22,19 @@ const MUSIC_TYPES: [&str; 3] = [
 
 /// The page of an episode has the id of its video in its own. Now and then, a
 /// search says nothing more than this about it.
-fn episode_page(endpoint: &Value) -> Option<&str> {
-    let id = endpoint.pointer("/browseEndpoint/browseId")?;
-    id.as_str()?.strip_prefix("MPED")
+fn episode_page(endpoint: At<'_>) -> Option<&str> {
+    let id = endpoint.at("browseEndpoint/browseId")?;
+    id.text()?.strip_prefix("MPED")
 }
 
 /// What a tap on something plays or opens, as far as that tells what it is.
-pub(super) fn kind(endpoint: Option<&Value>) -> Option<Kind> {
+pub(super) fn kind(endpoint: Option<At<'_>>) -> Option<Kind> {
     let endpoint = endpoint?;
-    let video = endpoint.pointer(concat!(
-        "/watchEndpoint/watchEndpointMusicSupportedConfigs/",
+    let video = endpoint.at(concat!(
+        "watchEndpoint/watchEndpointMusicSupportedConfigs/",
         "watchEndpointMusicConfig/musicVideoType"
     ));
-    match video.and_then(Value::as_str) {
+    match video.and_then(At::text) {
         Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE") => Some(Kind::Episode),
         Some(kind) if MUSIC_TYPES.contains(&kind) => Some(Kind::Music),
         Some(_) => Some(Kind::Video),
@@ -41,22 +42,18 @@ pub(super) fn kind(endpoint: Option<&Value>) -> Option<Kind> {
     }
 }
 
-fn page_type(endpoint: &Value) -> Option<&str> {
-    let kind = endpoint.pointer(concat!(
-        "/browseEndpoint/browseEndpointContextSupportedConfigs/",
-        "browseEndpointContextMusicConfig/pageType"
-    ));
-    kind?.as_str()
-}
-
-fn page_link(endpoint: Option<&Value>, name: &str) -> Option<PageLink> {
+fn page_link(endpoint: Option<At<'_>>, name: impl Into<Text>) -> Option<PageLink> {
     let endpoint = endpoint?;
     let page = endpoint.get("browseEndpoint")?;
     // The app has its own one for what it plays.
     if episode_page(endpoint).is_some() {
         return None;
     }
-    let kind = match page_type(endpoint) {
+    let kind = page.at(concat!(
+        "browseEndpointContextSupportedConfigs/",
+        "browseEndpointContextMusicConfig/pageType"
+    ));
+    let kind = match kind.and_then(At::text) {
         Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_AUDIOBOOK_ARTIST") => PageKind::Artist,
         Some("MUSIC_PAGE_TYPE_USER_CHANNEL") => PageKind::Channel,
         Some("MUSIC_PAGE_TYPE_ALBUM" | "MUSIC_PAGE_TYPE_AUDIOBOOK") => PageKind::Album,
@@ -64,148 +61,193 @@ fn page_link(endpoint: Option<&Value>, name: &str) -> Option<PageLink> {
         Some("MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE") => PageKind::Podcast,
         _ => PageKind::List,
     };
-    let field = |name| page.get(name).and_then(Value::as_str);
+    let field = |name| page.get(name).and_then(At::text);
     Some(PageLink {
         kind,
-        name: name.to_owned(),
-        id: field("browseId")?.to_owned(),
-        params: field("params").unwrap_or_default().to_owned(),
+        name: name.into(),
+        id: field("browseId")?.into(),
+        params: field("params").unwrap_or_default().into(),
     })
 }
 
-fn list<'a>(value: &'a Value, path: &str) -> &'a [Value] {
-    let list = value.pointer(path).and_then(Value::as_array);
-    list.map_or(&[], Vec::as_slice)
+/// One of the pieces that a text comes in.
+fn piece(run: At<'_>) -> &str {
+    let text = run.text().or_else(|| run.get("text")?.text());
+    text.unwrap_or_default()
 }
 
-fn text(value: &Value, path: &str) -> String {
-    let text = value.pointer(path).and_then(text_of);
-    text.unwrap_or_default().trim().to_owned()
+/// Something that the service says, piece by piece. Each one can lead to a page.
+#[derive(Clone, Copy)]
+pub(super) struct Part<'a>(pub List<'a>);
+
+impl<'a> Part<'a> {
+    pub fn of(text: At<'a>) -> Self {
+        let simple = text.get("simpleText").map(At::alone);
+        Self(simple.unwrap_or_else(|| text.list("runs")))
+    }
+
+    pub fn chars(self) -> impl Iterator<Item = char> {
+        self.0.iter().flat_map(|run| piece(run).chars())
+    }
+
+    /// Without the space around it.
+    pub fn text(self) -> Text {
+        let mut runs = self.0.iter();
+        match (runs.next(), runs.next()) {
+            (Some(all), None) => piece(all).trim().into(),
+            _ => compose(|line| self.add_to(line)),
+        }
+    }
+
+    /// Continue a line with it.
+    fn add_to(self, line: &mut String) {
+        if !line.is_empty() {
+            line.push_str(DOT);
+        }
+        let start = line.len();
+        for run in self.0.iter() {
+            let begins = line.len() == start;
+            let text = piece(run);
+            line.push_str(if begins { text.trim_start() } else { text });
+        }
+        line.truncate(start + line[start..].trim_end().len());
+    }
+
+    pub fn pages(self) -> impl Iterator<Item = PageLink> {
+        let page = |run: At<'a>| page_link(run.get("navigationEndpoint"), piece(run));
+        self.0.iter().filter_map(page)
+    }
 }
 
-/// Something that is said in a line, and the pages that it names.
-pub(super) struct Part {
-    pub text: String,
-    pub pages: Vec<PageLink>,
+impl fmt::Display for Part<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|run| f.write_str(piece(run)))
+    }
 }
 
 /// What a line says. The service puts a dot between one thing and the next.
-pub(super) fn parts(line: &[Value]) -> Vec<Part> {
-    fn text(run: &Value) -> &str {
-        run.get("text").and_then(Value::as_str).unwrap_or_default()
+pub(super) fn parts<'a>(line: List<'a>) -> impl Iterator<Item = Part<'a>> {
+    let is_space = |run| piece(run).trim().is_empty();
+    line.split(|run| piece(run) == " • ")
+        .filter(move |runs| !runs.iter().all(is_space))
+        .map(Part)
+}
+
+/// Several things in one line.
+fn said<'a>(parts: impl Iterator<Item = Part<'a>>) -> Text {
+    compose(|line| parts.for_each(|part| part.add_to(line)))
+}
+
+fn text(value: At<'_>, path: &str) -> Text {
+    let text = value.at(path).map(|text| Part::of(text).text());
+    text.unwrap_or_default()
+}
+
+/// Add those of a kind that is not among the pages so far.
+fn complete<'a>(pages: &mut Vec<PageLink>, more: impl Iterator<Item = &'a PageLink>) {
+    for page in more {
+        if pages.iter().all(|own| own.kind != page.kind) {
+            pages.push(page.clone());
+        }
     }
-    let part = |runs: &[Value]| Part {
-        text: runs.iter().map(text).collect::<String>().trim().to_owned(),
-        pages: runs
-            .iter()
-            .filter_map(|run| page_link(run.get("navigationEndpoint"), text(run)))
-            .collect(),
-    };
-    line.split(|run| text(run) == " • ")
-        .map(part)
-        .filter(|part| !part.text.is_empty())
-        .collect()
 }
 
 /// The recording that an entry plays. Below its title are `lines`, and the
 /// first thing in the first of them is who made it. An episode does not go by
-/// the place, but says which podcast it is from.
-fn track(
+/// the place, but says which podcast it is from. `common` is what the page says
+/// once for all of its tracks.
+fn track<'a>(
     video: &str,
-    title: String,
+    title: Text,
     kind: Kind,
-    lines: Vec<Vec<Part>>,
+    lines: impl Iterator<Item = List<'a>>,
     common: &SavedTrack,
 ) -> Option<SavedTrack> {
     if !valid_video_id(video) || title.is_empty() {
         return None;
     }
-    let mut track = SavedTrack {
+    let mut artist = common.artist.clone();
+    let mut album = common.album.clone();
+    let mut note = Text::default();
+    let pages = share(|pages| {
+        note = compose(|note| {
+            for (line, runs) in lines.enumerate() {
+                for (i, part) in parts(runs).enumerate() {
+                    let known = pages.len();
+                    pages.extend(part.pages());
+                    let names = |kind| pages[known..].iter().any(|page| page.kind == kind);
+                    let is_first = (line, i) == (0, 0);
+                    if names(PageKind::Album) {
+                        album = part.text();
+                    } else if names(PageKind::Podcast) || (is_first && kind != Kind::Episode) {
+                        artist = part.text();
+                    } else {
+                        part.add_to(note);
+                    }
+                }
+            }
+        });
+        if !pages.is_empty() {
+            complete(pages, common.pages.iter());
+        }
+    });
+    Some(SavedTrack {
         id: video_key(video),
-        youtube_id: Some(video.to_owned()),
+        youtube_id: Some(video.into()),
         title,
+        artist,
+        album,
+        cover: common.cover.clone(),
         kind,
-        ..Default::default()
-    };
-    let mut notes = Vec::new();
-    for (i, part) in lines.into_iter().enumerate().flat_map(|(line, parts)| {
-        let parts = parts.into_iter().enumerate();
-        parts.map(move |(i, part)| ((line, i), part))
-    }) {
-        let names = |kind| part.pages.iter().any(|page| page.kind == kind);
-        if names(PageKind::Album) {
-            track.album = part.text;
-        } else if names(PageKind::Podcast) || (i == (0, 0) && kind != Kind::Episode) {
-            track.artist = part.text;
+        pages: if pages.is_empty() {
+            Arc::clone(&common.pages)
         } else {
-            notes.push(part.text);
-        }
-        track.pages.extend(part.pages);
-    }
-    track.note = notes.join(DOT);
-    complete(&mut track, common);
-    Some(track)
+            pages
+        },
+        note,
+        ..Default::default()
+    })
 }
 
-/// Add what the page says once for all of its tracks.
-fn complete(track: &mut SavedTrack, common: &SavedTrack) {
-    if track.artist.is_empty() {
-        track.artist.clone_from(&common.artist);
-    }
-    if track.album.is_empty() {
-        track.album.clone_from(&common.album);
-    }
-    if track.cover.is_none() {
-        track.cover.clone_from(&common.cover);
-    }
-    for page in &common.pages {
-        if track.pages.iter().all(|own| own.kind != page.kind) {
-            track.pages.push(page.clone());
-        }
-    }
+fn picture(entry: At<'_>, field: &str) -> Option<Text> {
+    let picture = entry.get(field)?;
+    artwork(picture.at("musicThumbnailRenderer/thumbnail/thumbnails")?)
 }
 
-fn picture(entry: &Value, field: &str) -> Option<String> {
-    artwork(entry.pointer(&format!(
-        "/{field}/musicThumbnailRenderer/thumbnail/thumbnails"
-    ))?)
+fn is_round(entry: At<'_>, field: &str) -> bool {
+    let picture = entry.get(field);
+    let crop = picture.and_then(|picture| picture.at("musicThumbnailRenderer/thumbnailCrop"));
+    crop.and_then(At::text) == Some("MUSIC_THUMBNAIL_CROP_CIRCLE")
 }
 
-fn is_round(entry: &Value, field: &str) -> bool {
-    let crop = entry.pointer(&format!("/{field}/musicThumbnailRenderer/thumbnailCrop"));
-    crop.and_then(Value::as_str) == Some("MUSIC_THUMBNAIL_CROP_CIRCLE")
-}
-
-fn is_explicit(badges: Option<&Value>) -> bool {
-    let badges = badges.and_then(Value::as_array);
-    badges.into_iter().flatten().any(|badge| {
-        let icon = badge.pointer("/musicInlineBadgeRenderer/icon/iconType");
-        icon.and_then(Value::as_str) == Some("MUSIC_EXPLICIT_BADGE")
+fn is_explicit(badges: List<'_>) -> bool {
+    badges.iter().any(|badge| {
+        let icon = badge.at("musicInlineBadgeRenderer/icon/iconType");
+        icon.and_then(At::text) == Some("MUSIC_EXPLICIT_BADGE")
     })
 }
 
 /// A line of a list: a song, an episode, or a page that a search has found.
-fn row(row: &Value, common: &SavedTrack) -> Option<Item> {
+fn row(row: At<'_>, common: &SavedTrack) -> Option<Item> {
     let policy = row.get("musicItemRendererDisplayPolicy");
-    if policy.and_then(Value::as_str) == Some("MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT") {
+    if policy.and_then(At::text) == Some("MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT") {
         return None;
     }
-    let column = "/musicResponsiveListItemFlexColumnRenderer/text";
-    let columns = list(row, "/flexColumns").iter();
-    let mut columns = columns.map(|value| list(value, &format!("{column}/runs")));
-    let title = columns.next()?;
-    let lines: Vec<_> = columns.map(parts).collect();
-    let name = text(row, &format!("/flexColumns/0{column}"));
+    let columns = row.list("flexColumns").iter();
+    let mut lines =
+        columns.map(|column| column.list("musicResponsiveListItemFlexColumnRenderer/text/runs"));
+    let title = lines.next()?;
+    let name = Part(title).text();
     let cover = picture(row, "thumbnail");
     let whole = row.get("navigationEndpoint");
     let tap = title.first().and_then(|run| run.get("navigationEndpoint"));
     let tap = tap.or(whole);
     let video = row
-        .pointer("/playlistItemData/videoId")
-        .or_else(|| tap?.pointer("/watchEndpoint/videoId"));
-    let video = video.and_then(Value::as_str);
+        .at("playlistItemData/videoId")
+        .or_else(|| tap?.at("watchEndpoint/videoId"));
+    let video = video.and_then(At::text);
     let Some(video) = video.or_else(|| episode_page(tap?)) else {
-        let link = page_link(whole, &name)?;
+        let link = page_link(whole, name.clone())?;
         let shape = if is_round(row, "thumbnail") {
             Shape::Round
         } else {
@@ -213,32 +255,28 @@ fn row(row: &Value, common: &SavedTrack) -> Option<Item> {
         };
         return Some(Item::Card(Card {
             title: name,
-            subtitle: said(lines.into_iter().flatten()),
+            subtitle: said(lines.flat_map(parts)),
             cover,
             shape,
             link: Link::Page(link),
         }));
     };
-    let length = "/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text";
+    let length = "fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text";
     let kind = kind(tap).unwrap_or(Kind::Video);
     let mut track = track(video, name, kind, lines, common)?;
     track.duration = parse_length(&text(row, length)).unwrap_or_default();
-    track.explicit = is_explicit(row.get("badges"));
+    track.explicit = is_explicit(row.list("badges"));
     track.cover = cover.or(track.cover);
     Some(Item::Track(Arc::new(track), Shape::Square))
 }
 
-fn said(parts: impl Iterator<Item = Part>) -> String {
-    parts.map(|part| part.text).collect::<Vec<_>>().join(DOT)
-}
-
 /// A picture with a title: an album, an artist, a podcast or a video.
-fn card(card: &Value, common: &SavedTrack) -> Option<Item> {
+fn card(card: At<'_>, common: &SavedTrack) -> Option<Item> {
     let tap = card.get("navigationEndpoint")?;
-    let title = text(card, "/title");
-    let line = parts(list(card, "/subtitle/runs"));
+    let title = text(card, "title");
+    let line = card.list("subtitle/runs");
     let cover = picture(card, "thumbnailRenderer");
-    let ratio = card.get("aspectRatio").and_then(Value::as_str);
+    let ratio = card.get("aspectRatio").and_then(At::text);
     let shape = if is_round(card, "thumbnailRenderer") {
         Shape::Round
     } else if ratio == Some("MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_RECTANGLE_16_9") {
@@ -246,17 +284,17 @@ fn card(card: &Value, common: &SavedTrack) -> Option<Item> {
     } else {
         Shape::Square
     };
-    if let Some(video) = tap.pointer("/watchEndpoint/videoId") {
+    if let Some(video) = tap.at("watchEndpoint/videoId") {
         let kind = kind(Some(tap)).unwrap_or(Kind::Video);
-        let mut track = track(video.as_str()?, title, kind, vec![line], common)?;
-        track.explicit = is_explicit(card.get("subtitleBadges"));
+        let mut track = track(video.text()?, title, kind, [line].into_iter(), common)?;
+        track.explicit = is_explicit(card.list("subtitleBadges"));
         track.cover = cover.or(track.cover);
         return Some(Item::Track(Arc::new(track), shape));
     }
     Some(Item::Card(Card {
-        link: Link::Page(page_link(Some(tap), &title)?),
+        link: Link::Page(page_link(Some(tap), title.clone())?),
         title,
-        subtitle: said(line.into_iter()),
+        subtitle: said(parts(line)),
         cover,
         shape,
     }))
@@ -264,20 +302,19 @@ fn card(card: &Value, common: &SavedTrack) -> Option<Item> {
 
 /// An episode with all that is said about it. How long it is comes in words,
 /// "1 h 7 min", and goes first because the line may not fit.
-fn episode(row: &Value, common: &SavedTrack) -> Option<Item> {
+fn episode(row: At<'_>, common: &SavedTrack) -> Option<Item> {
     let tap = row.get("onTap");
-    let video = tap?.pointer("/watchEndpoint/videoId")?.as_str()?;
-    let length = "/playbackProgress/musicPlaybackProgressRenderer/durationText/runs";
-    let lines = ["/secondTitle/runs", length, "/subtitle/runs"];
-    let lines = lines.map(|line| parts(list(row, line)));
+    let video = tap?.at("watchEndpoint/videoId")?.text()?;
+    let length = "playbackProgress/musicPlaybackProgressRenderer/durationText/runs";
+    let lines = ["secondTitle/runs", length, "subtitle/runs"].map(|line| row.list(line));
     let kind = kind(tap).unwrap_or(Kind::Episode);
-    let mut track = track(video, text(row, "/title"), kind, lines.into(), common)?;
+    let mut track = track(video, text(row, "title"), kind, lines.into_iter(), common)?;
     track.cover = picture(row, "thumbnail").or(track.cover);
     Some(Item::Track(Arc::new(track), Shape::Wide))
 }
 
-fn items(entries: &[Value], common: &SavedTrack) -> Vec<Item> {
-    let item = |entry: &Value| {
+fn items(entries: List<'_>, common: &SavedTrack) -> Vec<Item> {
+    let item = |entry: At<'_>| {
         if let Some(value) = entry.get("musicResponsiveListItemRenderer") {
             row(value, common)
         } else if let Some(value) = entry.get("musicTwoRowItemRenderer") {
@@ -286,46 +323,47 @@ fn items(entries: &[Value], common: &SavedTrack) -> Vec<Item> {
             episode(entry.get("musicMultiRowListItemRenderer")?, common)
         }
     };
-    entries.iter().filter_map(item).collect()
+    let mut items = Vec::with_capacity(entries.iter().count());
+    items.extend(entries.iter().filter_map(item));
+    items
 }
 
 /// The entries of a list. Grids have another name for them.
-fn entries(value: &Value) -> &[Value] {
-    let entries = list(value, "/contents");
+fn entries(value: At<'_>) -> List<'_> {
+    let entries = value.list("contents");
     if entries.is_empty() {
-        list(value, "/items")
+        value.list("items")
     } else {
         entries
     }
 }
 
-fn rest(value: &Value, entries: &[Value], service: &'static str) -> Option<Rest> {
-    let own = value.pointer("/continuations/0/nextContinuationData/continuation");
-    let last = entries.last().and_then(|entry| {
-        let command = "/continuationItemRenderer/continuationEndpoint/continuationCommand/token";
-        entry.pointer(command)
+fn rest(value: Option<At<'_>>, entries: List<'_>, service: &'static str) -> Option<Rest> {
+    let own = value.and_then(|value| value.at("continuations/0/nextContinuationData/continuation"));
+    let last = entries.iter().last().and_then(|entry| {
+        entry.at("continuationItemRenderer/continuationEndpoint/continuationCommand/token")
     });
-    let token = own.or(last)?.as_str()?.into();
+    let token = own.or(last)?.text()?.into();
     Some(Rest { service, token })
 }
 
 /// The playlist that a shelf plays, if it is one.
-fn playlist<'a>(value: &'a Value, entries: &'a [Value]) -> Option<&'a str> {
-    let of_entry = |entry: &'a Value| {
+fn playlist<'a>(value: At<'a>, entries: List<'a>) -> Option<&'a str> {
+    let of_entry = |entry: At<'a>| {
         let tap = entry
-            .pointer(concat!(
-                "/musicResponsiveListItemRenderer/flexColumns/0/",
+            .at(concat!(
+                "musicResponsiveListItemRenderer/flexColumns/0/",
                 "musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint"
             ))
-            .or_else(|| entry.pointer("/musicTwoRowItemRenderer/navigationEndpoint"))
-            .or_else(|| entry.pointer("/musicMultiRowListItemRenderer/onTap"));
-        tap?.pointer("/watchEndpoint/playlistId")
+            .or_else(|| entry.at("musicTwoRowItemRenderer/navigationEndpoint"))
+            .or_else(|| entry.at("musicMultiRowListItemRenderer/onTap"));
+        tap?.at("watchEndpoint/playlistId")
     };
     let own = value.get("playlistId");
-    own.or_else(|| entries.iter().find_map(of_entry))?.as_str()
+    own.or_else(|| entries.iter().find_map(of_entry))?.text()
 }
 
-fn shelf(section: &Value, common: &SavedTrack, service: &'static str) -> Option<Shelf> {
+fn shelf(section: At<'_>, common: &SavedTrack, service: &'static str) -> Option<Shelf> {
     let carousel = section.get("musicCarouselShelfRenderer");
     let grid = section.get("gridRenderer");
     let value = carousel
@@ -338,24 +376,27 @@ fn shelf(section: &Value, common: &SavedTrack, service: &'static str) -> Option<
         return None;
     }
     // Some shelves have the title in a header, whose name depends on the shelf.
-    let header = value.get("header").and_then(Value::as_object);
-    let header = header.and_then(|header| header.values().next());
+    let header = value
+        .get("header")
+        .and_then(|header| header.values().next());
     let head = header.unwrap_or(value);
-    let title = text(head, "/title");
+    let title = text(head, "title");
     let more = [
-        head.pointer("/title/runs/0/navigationEndpoint"),
-        head.pointer("/moreContentButton/buttonRenderer/navigationEndpoint"),
+        head.at("title/runs/0/navigationEndpoint"),
+        head.at("moreContentButton/buttonRenderer/navigationEndpoint"),
         value.get("bottomEndpoint"),
     ];
-    let more = more.into_iter().find_map(|tap| page_link(tap, &title));
+    let more = more
+        .into_iter()
+        .find_map(|tap| page_link(tap, title.clone()));
     let in_column = value.get("numItemsPerColumn").and_then(|number| {
-        let text = number.as_str().and_then(|text| text.parse().ok());
-        text.or_else(|| Some(number.as_u64()? as usize))
+        let text = number.text().and_then(|text| text.parse().ok());
+        text.or(number.number())
     });
     // A grid can also be one of lines, where there is a lot to say about each.
-    let is_line = |entry: &Value| entry.get("musicMultiRowListItemRenderer").is_some();
+    let is_line = |entry: At<'_>| entry.get("musicMultiRowListItemRenderer").is_some();
     let layout = match (carousel, in_column) {
-        (Some(_), Some(rows)) if rows > 1 => Layout::Columns(rows),
+        (Some(_), Some(rows)) if rows > 1 => Layout::Columns(rows as usize),
         (Some(_), _) => Layout::Sideways,
         (None, _) if grid.is_some() && !entries.iter().any(is_line) => Layout::Grid,
         (None, _) => Layout::Rows,
@@ -365,43 +406,48 @@ fn shelf(section: &Value, common: &SavedTrack, service: &'static str) -> Option<
         layout,
         items,
         more,
-        rest: rest(value, entries, service),
+        rest: rest(Some(value), entries, service),
         follow: playlist(value, entries).map_or(Follow::Radio, |id| Follow::List(id.into())),
     })
 }
 
-fn shelves(sections: &[Value], common: &SavedTrack, service: &'static str) -> Vec<Shelf> {
+fn shelves<'a>(
+    sections: List<'a>,
+    common: &'a SavedTrack,
+    service: &'static str,
+) -> impl Iterator<Item = Shelf> {
     let shelves = sections.iter().flat_map(|section| {
         // Some come in a box of their own.
-        let inner = list(section, "/itemSectionRenderer/contents").iter();
-        inner.chain([section])
+        let inner = section.list("itemSectionRenderer/contents");
+        inner.iter().chain([section])
     });
-    shelves
-        .filter_map(|section| shelf(section, common, service))
-        .collect()
+    shelves.filter_map(move |section| shelf(section, common, service))
 }
 
+/// Where a page with two columns says what it is.
+const COLUMN_HEAD: &str = concat!(
+    "contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/",
+    "sectionListRenderer/contents/0/musicResponsiveHeaderRenderer"
+);
+
+/// What it says about itself there.
+const COLUMN_ABOUT: &str = "description/musicDescriptionShelfRenderer/description";
+
 /// What a page says about itself.
-fn head(answer: &Value, link: &PageLink) -> Page {
+fn head(answer: At<'_>, link: &PageLink) -> Page {
     let mut page = Page::default();
-    let icon = "/microformat/microformatDataRenderer/thumbnail/thumbnails";
-    page.icon = answer.pointer(icon).and_then(artwork);
-    if let Some(header) = answer.pointer(concat!(
-        "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/",
-        "sectionListRenderer/contents/0/musicResponsiveHeaderRenderer"
-    )) {
-        page.title = text(header, "/title");
-        let lines = ["/subtitle/runs", "/secondSubtitle/runs"];
-        page.subtitle = said(lines.iter().flat_map(|line| parts(list(header, line))));
-        page.about = text(
-            header,
-            "/description/musicDescriptionShelfRenderer/description",
-        );
+    let icon = "microformat/microformatDataRenderer/thumbnail/thumbnails";
+    page.icon = answer.at(icon).and_then(artwork);
+    if let Some(header) = answer.at(COLUMN_HEAD) {
+        page.title = text(header, "title");
+        let lines = ["subtitle/runs", "secondSubtitle/runs"].map(|line| header.list(line));
+        page.subtitle = said(lines.into_iter().flat_map(parts));
+        page.about = text(header, COLUMN_ABOUT);
         page.picture = picture(header, "thumbnail").map(|picture| (picture, Shape::Square));
-        for run in list(header, "/straplineTextOne/runs") {
-            let name = run.get("text").and_then(Value::as_str).unwrap_or_default();
-            let link = page_link(run.get("navigationEndpoint"), name);
-            page.by.push((name.to_owned(), link.map(Link::Page)));
+        for run in header.list("straplineTextOne/runs").iter() {
+            let name = Text::from(piece(run));
+            let link = page_link(run.get("navigationEndpoint"), name.clone());
+            page.by.push((name, link.map(Link::Page)));
         }
         return page;
     }
@@ -413,11 +459,11 @@ fn head(answer: &Value, link: &PageLink) -> Page {
         page.title.clone_from(&link.name);
         return page;
     };
-    page.title = text(header, "/title");
-    page.about = text(header, "/description");
-    page.subtitle = text(header, "/monthlyListenerCount");
+    page.title = text(header, "title");
+    page.about = text(header, "description");
+    page.subtitle = text(header, "monthlyListenerCount");
     if page.subtitle.is_empty() {
-        let count = "/subscriptionButton/subscribeButtonRenderer/longSubscriberCountText";
+        let count = "subscriptionButton/subscribeButtonRenderer/longSubscriberCountText";
         page.subtitle = text(header, count);
     }
     let banner = picture(header, "thumbnail").map(|picture| (picture, Shape::Wide));
@@ -436,51 +482,61 @@ fn common(page: &Page, own: &PageLink) -> SavedTrack {
                 _ => None,
             });
             SavedTrack {
-                artist: page.by.iter().map(|(name, _)| name.as_str()).collect(),
+                artist: match &page.by[..] {
+                    [(name, _)] => name.clone(),
+                    by => compose(|names| names.extend(by.iter().map(|(name, _)| &**name))),
+                },
                 album: page.title.clone(),
                 cover: cover.cloned(),
-                pages: by.chain([own]).cloned().collect(),
+                pages: share(|pages| complete(pages, by.chain([own]))),
                 ..Default::default()
             }
         }
         PageKind::Podcast | PageKind::Channel => SavedTrack {
             artist: page.title.clone(),
             cover: page.icon.as_ref().or(cover).cloned(),
-            pages: vec![own.clone()],
+            pages: share(|pages| pages.push(own.clone())),
             ..Default::default()
         },
         _ => SavedTrack::default(),
     }
 }
 
+/// Where the shelves of a page are, which can have one column or two.
+const SECTIONS: [&str; 2] = [
+    concat!(
+        "contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/",
+        "sectionListRenderer/contents"
+    ),
+    concat!(
+        "contents/twoColumnBrowseResultsRenderer/secondaryContents/",
+        "sectionListRenderer/contents"
+    ),
+];
+
+/// What a page has to say on a shelf of its own.
+fn description(sections: List<'_>) -> Option<Part<'_>> {
+    let mut sections = sections.iter();
+    let shelf = sections.find_map(|section| section.get("musicDescriptionShelfRenderer"))?;
+    shelf.get("description").map(Part::of)
+}
+
 /// A whole page. Fails only if there is nothing on it.
-pub(super) fn page(answer: &Value, link: &PageLink) -> Option<Page> {
+pub(super) fn page(answer: &Answer, link: &PageLink) -> Option<Page> {
+    let answer = answer.root();
     let mut page = head(answer, link);
     // It goes by the name that it has given itself.
     let own = PageLink {
-        kind: link.kind,
         name: page.title.clone(),
-        id: link.id.clone(),
-        params: link.params.clone(),
+        ..link.clone()
     };
-    page.common = common(&page, &own).into();
-    let single = concat!(
-        "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/",
-        "sectionListRenderer/contents"
-    );
-    let double = concat!(
-        "/contents/twoColumnBrowseResultsRenderer/secondaryContents/",
-        "sectionListRenderer/contents"
-    );
-    for sections in [single, double].map(|path| list(answer, path)) {
+    let common = common(&page, &own);
+    *Arc::make_mut(&mut page.common) = common;
+    for sections in SECTIONS.map(|path| answer.list(path)) {
         let shelves = shelves(sections, &page.common, "browse");
         page.shelves.extend(shelves);
         if page.about.is_empty() {
-            let about = sections.iter().find_map(|section| {
-                let about = section.get("musicDescriptionShelfRenderer")?;
-                Some(text(about, "/description"))
-            });
-            page.about = about.unwrap_or_default();
+            page.about = description(sections).map(Part::text).unwrap_or_default();
         }
     }
     // The entries of a podcast do not name its playlist, and that one often has
@@ -498,52 +554,52 @@ pub(super) fn page(answer: &Value, link: &PageLink) -> Option<Page> {
 }
 
 /// The lists that a search has found.
-pub(super) fn found(answer: &Value) -> Vec<Shelf> {
-    let sections = concat!(
-        "/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/",
+pub(super) fn found(answer: &Answer) -> Vec<Shelf> {
+    let sections = answer.root().list(concat!(
+        "contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/",
         "sectionListRenderer/contents"
-    );
-    shelves(list(answer, sections), &SavedTrack::default(), "search")
+    ));
+    shelves(sections, &SavedTrack::default(), "search").collect()
 }
 
 /// More entries of a list, and where it goes on after them.
 pub(super) fn more(
-    answer: &Value,
+    answer: &Answer,
     common: &SavedTrack,
     service: &'static str,
 ) -> (Vec<Item>, Option<Rest>) {
-    let added = list(
-        answer,
-        "/onResponseReceivedActions/0/appendContinuationItemsAction/continuationItems",
-    );
-    let named = answer
-        .get("continuationContents")
-        .and_then(Value::as_object);
-    let value = named.and_then(|lists| lists.values().next());
-    let value = value.unwrap_or(&Value::Null);
-    let entries = if added.is_empty() {
-        entries(value)
-    } else {
-        added
+    let answer = answer.root();
+    let added =
+        answer.list("onResponseReceivedActions/0/appendContinuationItemsAction/continuationItems");
+    let named = answer.get("continuationContents");
+    let named = named.and_then(|lists| lists.values().next());
+    let entries = match named {
+        Some(value) if added.is_empty() => entries(value),
+        _ => added,
     };
-    (items(entries, common), rest(value, entries, service))
+    (items(entries, common), rest(named, entries, service))
 }
 
 /// What the page of an episode says about it.
-pub(super) fn about(answer: &Value) -> Option<String> {
-    let link = PageLink {
-        kind: PageKind::List,
-        name: String::new(),
-        id: String::new(),
-        params: String::new(),
-    };
-    Some(page(answer, &link)?.about).filter(|about| !about.is_empty())
+pub(super) fn about(answer: &Answer) -> Option<String> {
+    let answer = answer.root();
+    let own = answer
+        .at(COLUMN_HEAD)
+        .and_then(|head| head.at(COLUMN_ABOUT));
+    let on_shelves = SECTIONS.map(|path| description(answer.list(path)));
+    let places = [own.map(Part::of)].into_iter().chain(on_shelves);
+    let mut texts = places.flatten().map(|part| {
+        let mut text = String::new();
+        part.add_to(&mut text);
+        text
+    });
+    texts.find(|about| !about.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn opens(page: &str, id: &str) -> Value {
         let context = json!({"browseEndpointContextMusicConfig": {
@@ -586,8 +642,11 @@ mod tests {
         json!({"musicThumbnailRenderer": {"thumbnail": {"thumbnails": images}}})
     }
 
-    fn picture_of(name: &str) -> Option<String> {
-        artwork(image(name).pointer("/musicThumbnailRenderer/thumbnail/thumbnails")?)
+    fn picture_of(name: &str) -> Option<Text> {
+        picture(
+            Answer::from(json!({ "image": image(name) })).root(),
+            "image",
+        )
     }
 
     fn row(columns: &[Value], length: Option<&str>) -> Value {
@@ -619,7 +678,7 @@ mod tests {
             kind,
             name: name.into(),
             id: id.into(),
-            params: String::new(),
+            params: Text::default(),
         }
     }
 
@@ -687,7 +746,7 @@ mod tests {
         });
 
         let asked = link(PageKind::Artist, "a banda", "UCband");
-        let page = page(&answer, &asked).unwrap();
+        let page = page(&answer.into(), &asked).unwrap();
         assert_eq!((&*page.title, &*page.about), ("Banda", "De Brasília."));
         assert_eq!(page.subtitle, "8 mi ouvintes mensais");
         assert_eq!(page.picture, picture_of("banner").map(|p| (p, Shape::Wide)));
@@ -704,7 +763,7 @@ mod tests {
             artist: "Banda".into(),
             album: "Dois".into(),
             note: "Tocou 202 mi vezes".into(),
-            pages: vec![artist, album.clone()],
+            pages: [artist, album.clone()].into(),
             ..Default::default()
         };
         let songs_of_it = Follow::List("OLAKsongs".into());
@@ -739,10 +798,10 @@ mod tests {
     }
 
     /// What two column pages have in common.
-    fn columns(header: Value, sections: Vec<Value>) -> Value {
+    fn columns(header: Value, sections: Vec<Value>) -> Answer {
         let mut answer = shelves_of(vec![json!({ "musicResponsiveHeaderRenderer": header })]);
         answer["secondaryContents"] = json!({"sectionListRenderer": {"contents": sections}});
-        json!({"contents": {"twoColumnBrowseResultsRenderer": answer}})
+        json!({"contents": {"twoColumnBrowseResultsRenderer": answer}}).into()
     }
 
     #[test]
@@ -777,12 +836,13 @@ mod tests {
         let guest = link(PageKind::Artist, "Convidada", "UCguest");
         let songs: Vec<_> = page.shelves[0].tracks().collect();
         assert_eq!((&*songs[0].artist, songs[0].duration), ("Banda", 299));
-        assert_eq!(songs[0].pages, [artist.clone(), album.clone()]);
+        assert_eq!(*songs[0].pages, [artist.clone(), album.clone()]);
+        assert!(Arc::ptr_eq(&songs[0].pages, &page.common.pages));
         assert_eq!(
             (&*songs[1].artist, songs[1].duration),
             ("Banda e Convidada", 3601)
         );
-        assert_eq!(songs[1].pages, [artist, guest, album]);
+        assert_eq!(*songs[1].pages, [artist, guest, album]);
         for song in songs {
             assert_eq!((&*song.album, &song.cover), ("Disco", &picture_of("Disco")));
         }
@@ -835,21 +895,21 @@ mod tests {
         assert_eq!((first.kind, &*first.artist), (Kind::Episode, "Conversa"));
         assert_eq!(first.note, "1 h 7 min  ·  há 5 dias");
         assert_eq!(
-            first.pages,
+            *first.pages,
             [link(PageKind::Podcast, "Conversa", "MPSPPLepisodes")]
         );
 
         let actions = json!([{"appendContinuationItemsAction": {
             "continuationItems": [episode("Segundo", "episode0002"), goes_on("last page")]
         }}]);
-        let answer = json!({ "onResponseReceivedActions": actions });
+        let answer = json!({ "onResponseReceivedActions": actions }).into();
         let (items, rest) = more(&answer, &page.common, "browse");
         let Item::Track(second, _) = &items[0] else {
             panic!("{items:?}");
         };
         assert_eq!((&*second.title, &second.pages), ("Segundo", &first.pages));
         assert_eq!((items.len(), rest.unwrap().token), (1, "last page".into()));
-        let (items, rest) = more(&json!({}), &page.common, "browse");
+        let (items, rest) = more(&json!({}).into(), &page.common, "browse");
         assert!(items.is_empty() && rest.is_none());
     }
 
@@ -863,7 +923,7 @@ mod tests {
             }});
             let mut answer = json!({"contents": {"tabbedSearchResultsRenderer": {}}});
             answer["contents"]["tabbedSearchResultsRenderer"] = shelves_of(vec![shelf]);
-            found(&answer)
+            found(&answer.into())
         };
         let show = || opens("PODCAST_SHOW_DETAIL_PAGE", "MPSPPLshow");
         let mut first = row(
@@ -901,7 +961,7 @@ mod tests {
         assert_eq!((&*track.artist, &*track.note), ("Conversa", "11 de dez."));
         assert_eq!(track.kind, Kind::Episode);
         let show = link(PageKind::Podcast, "Conversa", "MPSPPLshow");
-        assert_eq!(track.pages, std::slice::from_ref(&show));
+        assert_eq!(*track.pages, *std::slice::from_ref(&show));
         assert_eq!((&card.link, &*card.subtitle), (&Link::Page(show), "Canal"));
         assert_eq!(shelves[0].rest.as_ref().unwrap().service, "search");
         assert!(found_in(Vec::new()).is_empty());
@@ -918,25 +978,24 @@ mod tests {
             // One that did not exist when this was written.
             ("HOLOGRAM", Kind::Video),
         ] {
-            let tap = plays("video000001", name, None);
-            assert_eq!(kind(Some(&tap)), Some(expected), "{name}");
+            let tap = Answer::from(plays("video000001", name, None));
+            assert_eq!(kind(Some(tap.root())), Some(expected), "{name}");
         }
-        let page = opens("NON_MUSIC_AUDIO_TRACK_PAGE", "MPEDepisode0001");
-        assert_eq!(kind(Some(&page)), Some(Kind::Episode));
-        assert_eq!(kind(Some(&opens("ALBUM", "MPREdois"))), None);
+        let opened = |page, id| kind(Some(Answer::from(opens(page, id)).root()));
+        let episode = opened("NON_MUSIC_AUDIO_TRACK_PAGE", "MPEDepisode0001");
+        assert_eq!(episode, Some(Kind::Episode));
+        assert_eq!(opened("ALBUM", "MPREdois"), None);
     }
 
     #[test]
     fn an_episode_has_its_own_text() {
         let text = |text| {
             let section = json!({"musicDescriptionShelfRenderer": {"description": says(text)}});
-            json!({"contents": {"singleColumnBrowseResultsRenderer": shelves_of(vec![section])}})
+            let page = shelves_of(vec![section]);
+            about(&json!({"contents": {"singleColumnBrowseResultsRenderer": page}}).into())
         };
-        assert_eq!(
-            about(&text(" Sobre\no episódio ")).unwrap(),
-            "Sobre\no episódio"
-        );
-        assert_eq!(about(&text("")), None);
-        assert_eq!(about(&json!({})), None);
+        assert_eq!(text(" Sobre\no episódio ").unwrap(), "Sobre\no episódio");
+        assert_eq!(text(""), None);
+        assert_eq!(about(&json!({}).into()), None);
     }
 }

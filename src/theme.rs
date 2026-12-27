@@ -5,7 +5,7 @@
 //! stay distinctive). The accent is used sparingly — for the active nav
 //! item, the current track, favorite hearts, and the progress bar fill.
 
-use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Stroke};
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke};
 use std::sync::{Arc, LazyLock};
 
 // --- palette ----------------------------------------------------------
@@ -30,10 +30,41 @@ pub const TEXT_FAINT: Color32 = Color32::from_rgb(149, 146, 166);
 /// What the listener is through with.
 pub const HEARD: Color32 = Color32::from_rgb(138, 194, 166);
 
-pub fn bold(size: f32) -> egui::FontId {
-    // Headings ask for it in every frame. A clone of the name only counts.
-    static BOLD: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("Fira Bold".into()));
-    egui::FontId::new(size, BOLD.clone())
+/// One of the two faces of the app, in some size. The fonts of egui go by their
+/// names, which are more work to compare and to pass around.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Font {
+    size: f32,
+    bold: bool,
+}
+
+pub const fn regular(size: f32) -> Font {
+    Font { size, bold: false }
+}
+
+pub const fn bold(size: f32) -> Font {
+    Font { size, bold: true }
+}
+
+static BOLD: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("Fira Bold".into()));
+static ICONS: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("Phosphor".into()));
+
+impl Font {
+    /// The icons in this size.
+    pub fn icons(self) -> FontId {
+        FontId::new(self.size, FontFamily::clone(&ICONS))
+    }
+}
+
+impl From<Font> for FontId {
+    fn from(font: Font) -> Self {
+        let family = if font.bold {
+            FontFamily::clone(&BOLD)
+        } else {
+            FontFamily::Proportional
+        };
+        Self::new(font.size, family)
+    }
 }
 
 /// The app's icon. Android has the same one in `res`.
@@ -91,47 +122,33 @@ pub fn apply(ctx: &egui::Context) {
     install_visuals(ctx);
 }
 
-/// A real bold face gives headings a distinct weight. Keep the original
-/// fallback chain for other scripts and Phosphor for inline icons.
+/// A real bold face gives headings a distinct weight. Fira Sans has the Latin,
+/// Greek and Cyrillic letters, and Phosphor the icons. For whatever they lack,
+/// egui asks the fonts of the system.
 fn install_fonts(ctx: &egui::Context) {
-    const PHOSPHOR: &[u8] = include_bytes!("../assets/Phosphor.ttf");
-    const PHOSPHOR_FILL: &[u8] = include_bytes!("../assets/Phosphor-Fill.ttf");
-
-    let mut fonts = FontDefinitions::default();
-    for (name, bytes) in [
+    const FACES: [(&str, &[u8]); 4] = [
+        ("Fira", include_bytes!("../assets/FiraSans-Regular.ttf")),
+        ("Fira Bold", include_bytes!("../assets/FiraSans-Bold.ttf")),
+        ("Phosphor", include_bytes!("../assets/Phosphor.ttf")),
         (
-            "Fira",
-            include_bytes!("../assets/FiraSans-Regular.ttf").as_slice(),
+            "Phosphor Fill",
+            include_bytes!("../assets/Phosphor-Fill.ttf"),
         ),
-        (
-            "Fira Bold",
-            include_bytes!("../assets/FiraSans-Bold.ttf").as_slice(),
-        ),
-    ] {
-        fonts
-            .font_data
-            .insert(name.into(), Arc::new(FontData::from_static(bytes)));
+    ];
+    let mut fonts = FontDefinitions::empty();
+    for (name, bytes) in FACES {
+        let font = Arc::new(FontData::from_static(bytes));
+        fonts.font_data.insert(name.into(), font);
     }
-    fonts.font_data.insert(
-        "Phosphor".to_string(),
-        Arc::new(FontData::from_static(PHOSPHOR)),
-    );
-    fonts.font_data.insert(
-        "Phosphor Fill".to_string(),
-        Arc::new(FontData::from_static(PHOSPHOR_FILL)),
-    );
-    let regular = fonts.families.entry(FontFamily::Proportional).or_default();
-    regular.insert(0, "Fira".into());
-    regular.insert(1, "Phosphor Fill".into());
-    regular.push("Phosphor".into());
-    let mut heading = regular.clone();
-    heading[0] = "Fira Bold".into();
-    fonts.families.insert(bold(18.0).family, heading);
-    fonts
-        .families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .push("Phosphor".to_string());
+    for (family, faces) in [
+        (FontFamily::Proportional, &["Fira"][..]),
+        (FontFamily::Monospace, &["Fira"]),
+        (FontFamily::clone(&BOLD), &["Fira Bold"]),
+        (FontFamily::clone(&ICONS), &["Phosphor Fill", "Phosphor"]),
+    ] {
+        let faces = faces.iter().copied().map(String::from);
+        fonts.families.insert(family, faces.collect());
+    }
     ctx.set_fonts(fonts);
     #[cfg(target_os = "android")]
     ctx.add_font_provider(Arc::new(cjk_font()));
@@ -141,7 +158,8 @@ fn install_fonts(ctx: &egui::Context) {
 ///
 /// eframe finds system fonts for all scripts, but on Android only if the
 /// system lists them by name, which version 11 does not. Every version has one
-/// large font for these scripts. It is read when the first such text appears.
+/// large font for these scripts. It is opened when the first such text appears,
+/// and a clone of it shares the file.
 #[cfg(target_os = "android")]
 fn cjk_font() -> impl egui::epaint::text::FontProvider {
     let font = std::sync::OnceLock::new();
@@ -154,22 +172,25 @@ fn cjk_font() -> impl egui::epaint::text::FontProvider {
                 | '\u{f900}'..='\u{faff}' // more ideographs
                 | '\u{ff00}'..='\u{ffef}' // wide and narrow forms
         );
-        cjk.then(|| font.get_or_init(read_cjk_font).clone())?
+        cjk.then(|| font.get_or_init(open_cjk_font).clone())?
     }
 }
 
 #[cfg(target_os = "android")]
-fn read_cjk_font() -> Option<egui::epaint::text::FontInsert> {
+fn open_cjk_font() -> Option<egui::epaint::text::FontInsert> {
     let name = std::fs::read_dir("/system/fonts")
         .ok()?
         .filter_map(|file| file.ok()?.file_name().into_string().ok())
         .filter(|name| name.contains("CJK-Regular") && !name.contains("Serif"))
         .min()?;
-    let data = std::fs::read(format!("/system/fonts/{name}")).ok()?;
+    let file = std::fs::File::open(format!("/system/fonts/{name}")).ok()?;
+    // Only what a text needs of it is read, while a frame waits. Nobody writes
+    // to the files of the system.
+    let font = unsafe { memmap2::Mmap::map(&file) }.ok()?;
     log::info!("text in {name}");
     Some(egui::epaint::text::FontInsert {
         name,
-        data: FontData::from_owned(data),
+        data: FontData::from_blob(Arc::new(font), 0),
         // egui adds the one that it asks for.
         families: Vec::new(),
     })
@@ -184,6 +205,10 @@ fn install_visuals(ctx: &egui::Context) {
         v.window_fill = BG_PANEL;
         v.extreme_bg_color = BG_ELEV;
         v.faint_bg_color = BG_PANEL;
+        // egui paints up to four versions of a letter, for places between two
+        // pixels. On a phone, these are too small to tell, and Android itself
+        // does without.
+        v.text_options.subpixel_binning = cfg!(not(target_os = "android"));
 
         // Flat, rounded controls across the UI.
         let r = CornerRadius::same(10);

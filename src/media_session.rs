@@ -36,6 +36,8 @@ pub enum MediaEvent {
     Pause,
     Next,
     Previous,
+    /// The notification itself was tapped, and the app is in front.
+    Show,
 }
 
 /// Snapshot of what the system should show on the lock screen /
@@ -140,6 +142,13 @@ pub fn keyboard_open() -> bool {
     false
 }
 
+/// The app speaks another language now. No-op on desktop, where the menu of the
+/// icon is new every time.
+pub fn follow_language() {
+    #[cfg(target_os = "android")]
+    android_impl::follow_language();
+}
+
 /// While `on`, the screen does not turn off by itself. No-op on desktop.
 pub fn keep_screen_on(on: bool) {
     #[cfg(target_os = "android")]
@@ -239,20 +248,32 @@ pub fn poll() -> Option<MediaEvent> {
 #[cfg(target_os = "android")]
 mod android_impl;
 #[cfg(target_os = "android")]
-pub(crate) use android_impl::install_update;
+pub(crate) use android_impl::{
+    has_window, install_update, press, set_cover, system_language, way_back,
+};
 
 #[cfg(target_os = "android")]
 pub(crate) use android_impl::{
-    abandon_audio_focus, refresh_playback, refresh_position, request_audio_focus,
+    abandon_audio_focus, goes_on_updating, is_network_metered, refresh_playback, refresh_position,
+    request_audio_focus,
 };
 #[cfg(not(target_os = "android"))]
 pub(crate) use desktop::{
-    abandon_audio_focus, refresh_playback, refresh_position, request_audio_focus,
+    abandon_audio_focus, goes_on_updating, is_network_metered, refresh_playback, refresh_position,
+    request_audio_focus,
 };
 
 /// Every program may play at any time, and no notification shows the song.
 #[cfg(not(target_os = "android"))]
 mod desktop {
+    /// Nothing interrupts an update here.
+    pub fn goes_on_updating() -> bool {
+        false
+    }
+    /// A new version is as small as two songs.
+    pub fn is_network_metered() -> bool {
+        false
+    }
     pub fn request_audio_focus(_id: i64) -> i32 {
         1
     }

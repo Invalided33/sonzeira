@@ -1,5 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="18 18 72 72">
-  <!-- Same shapes as res/drawable/ic_launcher_*.xml. icon.png is this at 256 px. -->
+  <!-- Same shapes as res/drawable/ic_launcher_*.xml. icon.png is this at 256 px,
+       and icon.ico in the sizes of Windows. There, the invisible corners have the
+       color of the gradient as well. Otherwise, smaller icons would mix black into
+       the edge. -->
   <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="108" y2="108">
     <stop stop-color="#6A1BFF"/>
     <stop offset="1" stop-color="#FF4D8D"/>

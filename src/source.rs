@@ -11,13 +11,13 @@
 //! then takes another [`Route`]. After too many questions, such as searches, it
 //! stops answering them as well. Then the tunnel asks, see [`Questions`].
 
-use crate::models::SavedTrack;
+use crate::models::{SavedTrack, Text};
 use crate::tunnel::{Profile, Tunnel};
 use crate::youtube::{AudioStream, AudioUnavailable, Innertube, Web, refusal};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use reqwest::{Request, Response, StatusCode, header};
+use reqwest::{Request, Response, StatusCode, Url, header};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -30,10 +30,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Notify, OnceCell};
 use tokio::time::timeout;
 
-fn stream_is_current(uri: &str, now: SystemTime) -> bool {
-    let Ok(url) = url::Url::parse(uri) else {
-        return false;
-    };
+fn stream_is_current(url: &Url, now: SystemTime) -> bool {
     let Some((_, expires)) = url.query_pairs().find(|(k, _)| k == "expire") else {
         return true;
     };
@@ -78,7 +75,7 @@ fn network() -> Network {
 
 /// An enabled tunnel. It connects when first needed.
 struct TunnelRoute {
-    profile: Profile,
+    profile: Arc<Profile>,
     open: OnceCell<OpenTunnel>,
     /// When it did not connect for the last time.
     failed: Mutex<Option<Instant>>,
@@ -92,7 +89,7 @@ struct OpenTunnel {
 }
 
 impl TunnelRoute {
-    fn new(profile: Profile) -> Self {
+    fn new(profile: Arc<Profile>) -> Self {
         Self {
             profile,
             open: OnceCell::new(),
@@ -135,11 +132,12 @@ impl TunnelRoute {
         }
     }
 
-    async fn ask(&self, question: &Request) -> Result<Response> {
+    async fn ask(&self, question: Request) -> Result<Response> {
         let http = &self.open().await?.http;
-        let answer = match http.execute(copy(question)).await {
+        let again = copy(&question);
+        let answer = match http.execute(question).await {
             // The same goes for this one.
-            Err(e) if !e.is_timeout() => http.execute(copy(question)).await,
+            Err(e) if !e.is_timeout() => http.execute(again).await,
             answer => answer,
         }?;
         match refusal(answer.status(), answer.headers()) {
@@ -149,6 +147,8 @@ impl TunnelRoute {
     }
 }
 
+/// Asking uses a question up. This one is for asking again, about the same
+/// body.
 fn copy(question: &Request) -> Request {
     question.try_clone().expect("a question is not a stream")
 }
@@ -173,17 +173,20 @@ impl Questions {
 
     async fn answer(&self, question: Request) -> Result<Response> {
         let tunnel = self.tunnel.lock().unwrap().clone();
-        let mut trouble = None;
-        if let Some(tunnel) = &tunnel
-            && self.is_refused()
-        {
-            match tunnel.ask(&question).await {
-                Ok(answer) => return Ok(answer),
-                Err(e) => trouble = Some(e),
+        let (mut trouble, mut detour) = (None, None);
+        if let Some(tunnel) = tunnel {
+            let question = copy(&question);
+            if self.is_refused() {
+                match tunnel.ask(question).await {
+                    Ok(answer) => return Ok(answer),
+                    Err(e) => trouble = Some(e),
+                }
+            } else {
+                detour = Some((tunnel, question));
             }
         }
         // Without a connection, the tunnel has none either.
-        let answer = self.http.execute(copy(&question)).await?;
+        let answer = self.http.execute(question).await?;
         if refusal(answer.status(), answer.headers()).is_none() {
             *self.refused.lock().unwrap() = None;
             return Ok(answer);
@@ -191,10 +194,10 @@ impl Questions {
         if let Some(trouble) = trouble {
             return Err(trouble);
         }
-        let Some(tunnel) = tunnel else {
+        let Some((tunnel, question)) = detour else {
             return Ok(answer);
         };
-        let answer = tunnel.ask(&question).await?;
+        let answer = tunnel.ask(question).await?;
         log::info!("YouTube refuses to answer this address, but not the tunnel");
         *self.refused.lock().unwrap() = Some((Instant::now() + DETOUR_MEMORY, network()));
         Ok(answer)
@@ -220,8 +223,8 @@ pub struct YouTubeSource {
     yt: Innertube,
     http3: Innertube,
     tunnel: Arc<TunnelSlot>,
-    video_cache: Mutex<HashMap<u64, Arc<OnceCell<String>>>>,
-    url_cache: Mutex<HashMap<String, Arc<AudioStream>>>,
+    video_cache: Mutex<HashMap<u64, Arc<OnceCell<Text>>>>,
+    url_cache: Mutex<HashMap<Text, Arc<AudioStream>>>,
     /// The route that worked while a simpler one was refused. Prefer it until then.
     detour: Mutex<Option<(Route, Instant)>>,
     /// Do not ask from this address again before then.
@@ -257,7 +260,7 @@ impl YouTubeSource {
 
     /// Choose the route for networks that YouTube refuses. Turning it off
     /// closes the tunnel, so forget the streams that depend on it.
-    pub fn set_tunnel(&self, profile: Option<Profile>) {
+    pub fn set_tunnel(&self, profile: Option<Arc<Profile>>) {
         let route = profile.map(|profile| Arc::new(TunnelRoute::new(profile)));
         *self.tunnel.lock().unwrap() = route;
         self.url_cache.lock().unwrap().clear();
@@ -285,10 +288,10 @@ impl YouTubeSource {
 
     /// An exact video from the recommendation queue always takes precedence.
     /// Both the radio seed and the stream use this same recording.
-    pub async fn match_video(&self, track: &SavedTrack) -> Result<String> {
-        if let Some(id) = track.youtube_id.as_deref() {
+    pub async fn match_video(&self, track: &SavedTrack) -> Result<Text> {
+        if let Some(id) = &track.youtube_id {
             anyhow::ensure!(!id.trim().is_empty(), "empty YouTube video id");
-            return Ok(id.to_owned());
+            return Ok(id.clone());
         }
         if !self.can_resolve(track) {
             bail!("no matching recording for '{}'", track.title);
@@ -316,19 +319,19 @@ impl YouTubeSource {
         // before matching a new play request, leaving service checks intact.
         {
             let mut cache = self.url_cache.lock().unwrap();
-            if let Some(stream) = cache.get(&video_id) {
+            if let Some(stream) = cache.get(&*video_id) {
                 if stream_is_current(&stream.url, SystemTime::now()) {
                     return Ok(Arc::clone(stream));
                 }
-                cache.remove(&video_id);
+                cache.remove(&*video_id);
             }
         }
         self.request_stream(&video_id).await
     }
 
     /// Every route, starting with the last detour for as long as it is fresh.
-    fn routes(&self) -> Vec<Route> {
-        let mut routes = vec![Route::Direct, Route::Http3, Route::Tunnel];
+    fn routes(&self) -> [Route; 3] {
+        let mut routes = [Route::Direct, Route::Http3, Route::Tunnel];
         if let Some((detour, until)) = *self.detour.lock().unwrap()
             && until > Instant::now()
         {
@@ -361,7 +364,7 @@ impl YouTubeSource {
                     self.url_cache
                         .lock()
                         .unwrap()
-                        .insert(video_id.to_owned(), Arc::clone(&stream));
+                        .insert(stream.video_id.clone(), Arc::clone(&stream));
                     return Ok(stream);
                 }
                 Err(e) => e,
@@ -410,7 +413,7 @@ impl YouTubeSource {
                 open.yt.distrust(&stream);
             }
         }
-        self.url_cache.lock().unwrap().remove(&stream.video_id);
+        self.url_cache.lock().unwrap().remove(&*stream.video_id);
         self.request_stream(&stream.video_id).await
     }
 
@@ -429,8 +432,8 @@ impl YouTubeSource {
 }
 
 // -------------------------------------------------------------------------
-// Growing buffer. Keep the original HTTP allocations so a seek can
-// revisit earlier audio without copying each range into a second buffer.
+// Growing buffer. Holds the pieces that have arrived, so that a seek can
+// revisit earlier audio. It only grows by what each of them takes.
 // -------------------------------------------------------------------------
 
 /// How far playback is ahead of the listener.
@@ -661,14 +664,10 @@ impl GrowingBuffer {
         }
     }
 
-    pub fn append(&self, data: &[u8]) {
-        self.append_bytes(Bytes::copy_from_slice(data));
-    }
-
     /// Continue a buffer that is only ever filled from start to end.
-    pub fn append_bytes(&self, bytes: Bytes) {
+    pub fn append(&self, bytes: impl Into<Bytes>) {
         let start = self.lock().len;
-        self.insert(start, bytes);
+        self.insert(start, bytes.into());
     }
 
     /// Store bytes that were missing so far.
@@ -753,7 +752,7 @@ impl GrowingBuffer {
     /// sources that already have all the bytes.
     pub fn from_vec(data: Vec<u8>) -> Self {
         let buf = Self::with_capacity(data.len());
-        buf.append_bytes(data.into());
+        buf.append(data);
         buf.seal();
         buf
     }
@@ -857,12 +856,8 @@ impl Seek for GrowingReader {
 /// `Seek` impl always succeeds, and a read of bytes that haven't arrived
 /// yet makes the fetcher get them next.
 ///
-/// `byte_len` reports the stream's *final* total when the resolver
-/// gave us one up front (via `GrowingBuffer::with_capacity`), which
-/// is what `symphonia-format-mkv` needs to open the container — its
-/// `try_new` path refuses to proceed when a seekable source has no
-/// known length. If no size is known we fall back to the current
-/// buffered length so symphonia at least sees something.
+/// `byte_len` is the length that a complete file has. A stream tells it up
+/// front, and the readers of MP3, MP4 and Ogg look for the end with it.
 impl symphonia::core::io::MediaSource for GrowingReader {
     fn is_seekable(&self) -> bool {
         true
@@ -919,7 +914,9 @@ enum Target<'a> {
 impl Target<'_> {
     async fn store(&self, start: u64, bytes: Bytes) -> io::Result<()> {
         match self {
-            Self::Buffer(buffer) => buffer.insert(start, bytes),
+            // hyper reads 16 KB at a time into memory for 32, and any part of
+            // it keeps all of it. A recording would take twice its size.
+            Self::Buffer(buffer) => buffer.insert(start, Bytes::copy_from_slice(&bytes)),
             Self::File(file) => {
                 let mut file = file.lock().await;
                 file.seek(SeekFrom::Start(start)).await?;
@@ -1063,7 +1060,7 @@ where
             return Ok(());
         }
         let fresh = (self.renew)(Arc::clone(&stale), refused).await?;
-        if (fresh.content_length, &fresh.mime) != (stale.content_length, &stale.mime) {
+        if (fresh.content_length, &fresh.codec) != (stale.content_length, &stale.codec) {
             return Err(AudioUnavailable::Refused("the audio file changed".into()).into());
         }
         *self.stream.lock().unwrap() = fresh;
@@ -1078,7 +1075,7 @@ async fn fetch_range(
     range: &mut Range<u64>,
     out: &Target<'_>,
 ) -> Result<(), RangeError> {
-    let request = stream.http.get(&stream.url).header(
+    let request = stream.http.get(stream.url.clone()).header(
         header::RANGE,
         format!("bytes={}-{}", range.start, range.end - 1),
     );
@@ -1112,12 +1109,15 @@ async fn fetch_range(
 }
 
 #[cfg(test)]
-fn test_stream(url: String, content_length: u64) -> Arc<AudioStream> {
+const TEST_BITRATE: u64 = 128_000;
+
+#[cfg(test)]
+fn test_stream(url: &str, content_length: u64) -> Arc<AudioStream> {
     Arc::new(AudioStream {
-        url,
+        url: url.parse().unwrap(),
         content_length,
-        bitrate: 128_000,
-        mime: "audio/webm".into(),
+        bitrate: TEST_BITRATE,
+        codec: "opus".into(),
         video_id: "video".into(),
         http: crate::http::client().unwrap(),
         session: None,
@@ -1132,19 +1132,16 @@ mod resolution_tests {
     #[test]
     fn cache_drops_expired_streams_after_long_pauses() {
         let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
-        assert!(!stream_is_current(
-            "https://example.org/audio?expire=999",
-            now
-        ));
-        assert!(!stream_is_current(
-            "https://example.org/audio?expire=1015",
-            now
-        ));
-        assert!(stream_is_current(
-            "https://example.org/audio?expire=1600",
-            now
-        ));
-        assert!(stream_is_current("https://example.org/audio", now));
+        for (query, is_current) in [
+            ("?expire=999", false),
+            ("?expire=1015", false),
+            ("?expire=1600", true),
+            ("", true),
+        ] {
+            let url = format!("https://example.org/audio{query}");
+            let url = url.parse().unwrap();
+            assert_eq!(stream_is_current(&url, now), is_current, "{url}");
+        }
     }
 
     fn youtube() -> YouTubeSource {
@@ -1171,7 +1168,7 @@ mod resolution_tests {
         let later = Instant::now() + DETOUR_MEMORY;
         *yt.detour.lock().unwrap() = Some((Route::Http3, later));
         *yt.rate_limit.lock().unwrap() = Some(later);
-        let stream = test_stream("https://example.org/audio".into(), 1);
+        let stream = test_stream("https://example.org/audio", 1);
         yt.url_cache.lock().unwrap().insert("video".into(), stream);
         for network in [wifi, Network::default(), wifi] {
             yt.follow_network(network);
@@ -1192,7 +1189,7 @@ mod resolution_tests {
             "private_key": key, "peer_key": key,
             "addresses": ["10.0.0.2"], "endpoints": ["127.0.0.1:9"],
         });
-        TunnelRoute::new(serde_json::from_value(profile).unwrap())
+        TunnelRoute::new(Arc::new(serde_json::from_value(profile).unwrap()))
     }
 
     #[tokio::test]
@@ -1330,18 +1327,18 @@ mod resolution_tests {
         yt.video_cache
             .lock()
             .unwrap()
-            .insert(42, Arc::new(OnceCell::from("recording_A".to_owned())));
+            .insert(42, Arc::new(OnceCell::from(Text::from("recording_A"))));
         for id in ["recording_A", "recording_B"] {
             let url = format!("https://example.invalid/{id}");
             yt.url_cache
                 .lock()
                 .unwrap()
-                .insert(id.into(), test_stream(url, 1000));
+                .insert(id.into(), test_stream(&url, 1000));
         }
         track.youtube_id = Some("recording_B".into());
         assert_eq!(yt.match_video(&track).await.unwrap(), "recording_B");
         assert_eq!(
-            yt.resolve_stream(&track).await.unwrap().url,
+            yt.resolve_stream(&track).await.unwrap().url.as_str(),
             "https://example.invalid/recording_B"
         );
         track.youtube_id = Some("".into());
@@ -1479,7 +1476,7 @@ mod buffer_tests {
     #[test]
     fn a_newer_reader_releases_the_one_left_behind() {
         let buffer = GrowingBuffer::for_playback(1000, 0);
-        buffer.append(b"heard");
+        buffer.append("heard");
         let mut old = buffer.reader();
         let blocked = std::thread::spawn(move || {
             let mut heard = Vec::new();
@@ -1504,12 +1501,12 @@ mod buffer_tests {
         let stream = GrowingBuffer::with_capacity(6);
         let mut reader = stream.reader();
         assert_eq!(reader.read(&mut []).unwrap(), 0);
-        stream.append_bytes(Bytes::new());
+        stream.append(Bytes::new());
         let range = Bytes::from_static(b"abc");
         let ptr = range.as_ptr();
-        stream.append_bytes(range);
+        stream.append(range);
         assert_eq!(stream.lock().chunks[&0].as_ptr(), ptr);
-        stream.append(b"def");
+        stream.append("def");
         let mut result = [0; 4];
         reader.seek(SeekFrom::Start(1)).unwrap();
         reader.read_exact(&mut result).unwrap();
@@ -1527,7 +1524,7 @@ mod buffer_tests {
     #[test]
     fn a_truncated_transfer_is_not_a_natural_end_of_track() {
         let buffer = GrowingBuffer::for_playback(8, 0);
-        buffer.append(b"part");
+        buffer.append("part");
         buffer.fail("connection reset");
         assert!(buffer.wait_until_ready().is_err());
         let mut heard = Vec::new();
@@ -1643,19 +1640,18 @@ mod transfer_tests {
         use crate::audio::{Audio, difference, rest, test_webm};
         let file = test_webm(60);
         let total = file.len() as u64;
-        let bitrate = test_stream(String::new(), total).bitrate;
         let [read_ahead, play_range] =
-            [READ_AHEAD, PLAY_RANGE].map(|time| time.as_secs() * bitrate / 8);
+            [READ_AHEAD, PLAY_RANGE].map(|time| time.as_secs() * TEST_BITRATE / 8);
         assert!(total > 4 * (read_ahead + play_range), "{total} bytes");
         let whole = GrowingBuffer::from_vec(file.clone());
         let expected = rest(&mut Audio::open(whole.reader()).unwrap());
         let expected = &expected[52 * 48_000..][..24_000];
         let (url, requests) = serve(file, |_, _| Reply::Whole);
-        let buffer = GrowingBuffer::for_playback(total as usize, bitrate);
+        let buffer = GrowingBuffer::for_playback(total as usize, TEST_BITRATE);
         let playing = buffer.clone();
         let fetch =
             tokio::spawn(
-                async move { transfer(test_stream(url, total), &playing, no_renewal).await },
+                async move { transfer(test_stream(&url, total), &playing, no_renewal).await },
             );
         let player = buffer.clone();
         let heard = tokio::task::spawn_blocking(move || {
@@ -1696,7 +1692,7 @@ mod transfer_tests {
             cut.lock().unwrap().pop().unwrap_or(Reply::Whole)
         });
         let buffer = GrowingBuffer::with_capacity(file.len());
-        transfer(test_stream(url, 300_000), &buffer, no_renewal)
+        transfer(test_stream(&url, 300_000), &buffer, no_renewal)
             .await
             .unwrap();
         assert_eq!(content(&buffer), file);
@@ -1720,11 +1716,11 @@ mod transfer_tests {
         let renewals = Mutex::new(Vec::new());
         let buffer = GrowingBuffer::with_capacity(file.len());
         transfer(
-            test_stream(format!("{url}/old"), total),
+            test_stream(&format!("{url}/old"), total),
             &buffer,
             |stale, refused| {
                 renewals.lock().unwrap().push((stale, refused));
-                let fresh = test_stream(format!("{url}/new"), total);
+                let fresh = test_stream(&format!("{url}/new"), total);
                 async { Ok(fresh) }
             },
         )
@@ -1734,9 +1730,9 @@ mod transfer_tests {
         let renewals = renewals.into_inner().unwrap();
         let renewals: Vec<_> = renewals
             .iter()
-            .map(|(s, refused)| (&s.url, *refused))
+            .map(|(s, refused)| (s.url.as_str(), *refused))
             .collect();
-        assert_eq!(renewals, [(&format!("{url}/old"), true)]);
+        assert_eq!(renewals, [(&*format!("{url}/old"), true)]);
         let mut served: Vec<_> = requests
             .lock()
             .unwrap()
@@ -1757,13 +1753,13 @@ mod transfer_tests {
         let (url, _) = serve(file.clone(), |_, _| Reply::Whole);
         let path = std::env::temp_dir().join("sonzeira-download.partial");
         let saved = tokio::fs::File::create(&path).await.unwrap();
-        save(test_stream(url.clone(), total), saved, no_renewal)
+        save(test_stream(&url, total), saved, no_renewal)
             .await
             .unwrap();
         assert!(std::fs::read(&path).unwrap() == file);
         // This one cannot be written to, like a full disk. Do not insist.
         let full = tokio::fs::File::open(&path).await.unwrap();
-        let result = save(test_stream(url, total), full, no_renewal);
+        let result = save(test_stream(&url, total), full, no_renewal);
         let result = timeout(Duration::from_secs(5), result).await.unwrap();
         assert!(result.unwrap_err().is::<io::Error>());
         std::fs::remove_file(&path).unwrap();
@@ -1774,7 +1770,7 @@ mod transfer_tests {
         let (url, requests) = serve(noise(1000), |_, _| Reply::Status(403));
         // YouTube refuses the new network as well.
         let buffer = GrowingBuffer::for_playback(1000, 0);
-        let refused = transfer(test_stream(url.clone(), 1000), &buffer, async |_, _| {
+        let refused = transfer(test_stream(&url, 1000), &buffer, async |_, _| {
             Err(AudioUnavailable::VerificationRequired.into())
         })
         .await
@@ -1786,9 +1782,8 @@ mod transfer_tests {
         assert!(buffer.failed() && buffer.wait_until_ready().is_err());
         // Another recording must not continue this one.
         let buffer = GrowingBuffer::for_playback(1000, 0);
-        let other = url.clone();
-        let changed = transfer(test_stream(url, 1000), &buffer, async |_, _| {
-            Ok(test_stream(other.clone(), 999))
+        let changed = transfer(test_stream(&url, 1000), &buffer, async |_, _| {
+            Ok(test_stream(&url, 999))
         });
         assert!(changed.await.unwrap_err().to_string().contains("changed"));
         assert_eq!(requests.lock().unwrap().len(), 2);

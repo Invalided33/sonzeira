@@ -10,12 +10,18 @@ use bytes::{BufMut, Bytes};
 use h3::client::SendRequest;
 use h3_quinn::OpenStreams;
 use quinn::crypto::rustls::QuicClientConfig;
+use quinn::udp::{RecvMeta, Transmit};
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::{Method, StatusCode};
 use std::future::poll_fn;
+use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as Task, Poll, ready};
 use std::time::Duration;
+use tokio::io::ReadBuf;
+use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 /// Some networks drop UDP without a word.
@@ -71,13 +77,67 @@ impl Http3 {
             SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
             SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
         };
-        let link = quinn::Endpoint::client((local, 0).into())?
+        let socket = Arc::new(Socket(UdpSocket::bind((local, 0)).await?));
+        let runtime = Arc::new(quinn::TokioRuntime);
+        let endpoint =
+            quinn::Endpoint::new_with_abstract_socket(Default::default(), None, socket, runtime)?;
+        let link = endpoint
             .connect_with(self.config.clone(), address, host)?
             .await?;
         let (mut driver, requests) = h3::client::new(h3_quinn::Connection::new(link)).await?;
         // Ends, and closes the connection, when `requests` is dropped.
         tokio::spawn(async move { poll_fn(|cx| driver.poll_close(cx)).await });
         Ok(Connection { requests })
+    }
+}
+
+/// Takes packets one by one. On a phone, the socket of quinn lets the system
+/// join up to 64 of them, and reads 32 times that at once. It reserves 3 MB for
+/// it, whatever arrives, and an answer has some hundred packets.
+#[derive(Debug)]
+struct Socket(UdpSocket);
+
+impl quinn::AsyncUdpSocket for Socket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(Room(self))
+    }
+
+    fn try_send(&self, packet: &Transmit<'_>) -> io::Result<()> {
+        let sent = self.0.try_send_to(packet.contents, packet.destination);
+        sent.map(drop)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Task<'_>,
+        rooms: &mut [IoSliceMut<'_>],
+        packets: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let mut room = ReadBuf::new(&mut rooms[0]);
+        let addr = ready!(self.0.poll_recv_from(cx, &mut room))?;
+        let len = room.filled().len();
+        packets[0] = RecvMeta {
+            addr,
+            len,
+            stride: len,
+            ecn: None,
+            dst_ip: None,
+        };
+        Poll::Ready(Ok(1))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+/// Waits until the socket takes another packet.
+#[derive(Debug)]
+struct Room(Arc<Socket>);
+
+impl quinn::UdpPoller for Room {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Task<'_>) -> Poll<io::Result<()>> {
+        self.0.0.poll_send_ready(cx)
     }
 }
 
@@ -128,12 +188,11 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::crypto::ring;
     use rustls::pki_types::PrivateKeyDer;
 
     /// Answers each request with its path, one header and its body.
     fn echo_server() -> (SocketAddr, Http3, tokio::task::JoinHandle<()>) {
-        let provider = Arc::new(ring::default_provider());
+        let provider = Arc::new(crate::http::provider());
         let identity = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
         let certificate = identity.cert.der().clone();
         let key = PrivateKeyDer::try_from(identity.signing_key.serialize_der()).unwrap();

@@ -3,18 +3,18 @@
 //! The UI, notification and decoder all advance the same queue. The UI also
 //! draws it. For that, it gets a copy in every frame, which shares all there is
 //! and only counts references.
-use crate::models::{Follow, Kind, Rest, SavedTrack};
+use crate::models::{Caseless, Follow, Kind, Rest, SavedTrack, Text, Tracks, own};
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone, Default)]
 pub struct QueueSnapshot {
-    pub tracks: Arc<Vec<Arc<SavedTrack>>>,
+    pub tracks: Tracks,
     pub pos: usize,
     /// Where more of them come from.
     pub follow: Follow,
     pub fetching: bool,
     /// Taken out by the listener. They must not come back by themselves.
-    removed: Arc<Vec<Arc<SavedTrack>>>,
+    removed: Tracks,
     /// The track that the ones being fetched come after.
     seed: u64,
     /// The last track known of the playlist that the queue follows. It may be
@@ -35,27 +35,30 @@ pub struct Request {
 #[derive(Default)]
 pub struct Found {
     /// The video that the seed turned out to be.
-    pub video: Option<String>,
+    pub video: Option<Text>,
     pub tracks: Vec<Arc<SavedTrack>>,
     /// Where the page goes on after them.
     pub rest: Option<Rest>,
 }
 
 impl QueueSnapshot {
-    pub fn replace(&mut self, mut tracks: Vec<Arc<SavedTrack>>, pos: usize, follow: Follow) {
+    pub fn replace(&mut self, mut tracks: Tracks, pos: usize, follow: Follow) {
         let mut pos = pos.min(tracks.len().saturating_sub(1));
         // A search page is a catalog of alternatives, never a playlist.
-        if follow == Follow::Radio && !tracks.is_empty() {
-            tracks = vec![tracks.swap_remove(pos)];
+        if follow == Follow::Radio && tracks.len() > 1 {
+            tracks = Tracks::new(vec![Arc::clone(&tracks[pos])]);
             pos = 0;
         }
         *self = Self {
             generation: self.generation.wrapping_add(1),
             end: tracks.last().map(Arc::clone),
-            tracks: tracks.into(),
+            tracks,
             pos,
             follow,
-            ..Default::default()
+            fetching: false,
+            removed: Tracks::default(),
+            seed: 0,
+            advance_pending: false,
         };
     }
 
@@ -84,7 +87,7 @@ impl QueueSnapshot {
     /// later, it moves up.
     pub fn play_next(&mut self, track: Arc<SavedTrack>) {
         let next = self.pos + 1;
-        let tracks = Arc::make_mut(&mut self.tracks);
+        let tracks = own(&mut self.tracks, 1);
         if let Some(later) = tracks.iter().skip(next).position(|t| t.id == track.id) {
             tracks.remove(next + later);
         }
@@ -94,8 +97,8 @@ impl QueueSnapshot {
     /// Take out a track that has not played yet.
     pub fn remove(&mut self, index: usize) {
         if index > self.pos && index < self.tracks.len() {
-            let track = Arc::make_mut(&mut self.tracks).remove(index);
-            Arc::make_mut(&mut self.removed).push(track);
+            let track = own(&mut self.tracks, 0).remove(index);
+            own(&mut self.removed, 1).push(track);
         }
     }
 
@@ -155,10 +158,10 @@ impl QueueSnapshot {
         let advance = std::mem::take(&mut self.advance_pending);
         let Found {
             video,
-            tracks: found,
+            tracks: mut found,
             rest,
         } = found?;
-        let tracks = Arc::make_mut(&mut self.tracks);
+        let tracks = own(&mut self.tracks, found.len());
         // Most of them had it from the start.
         if video.is_some()
             && let Some(track) = tracks.iter_mut().find(|t| t.id == self.seed)
@@ -180,20 +183,19 @@ impl QueueSnapshot {
         // including the original search hit. Episodes and the songs of a
         // playlist are all wanted. Keep the provider's order.
         let radio = self.follow == Follow::Radio;
-        let title = |track: &SavedTrack| track.title.trim().to_lowercase();
+        let title = |track: &SavedTrack| Caseless(track.title.clone());
         let known = || tracks.iter().chain(self.removed.iter());
-        let mut ids: HashSet<_> = known().filter_map(|t| t.youtube_id.as_deref()).collect();
+        let mut ids: HashSet<_> = known().filter_map(|t| t.youtube_id.clone()).collect();
         let mut titles = HashSet::new();
         if radio {
             titles.extend(known().map(|t| title(t)));
         }
-        let new = found.iter().filter(|track| {
-            let id = track.youtube_id.as_deref();
+        found.retain(|track| {
+            let id = track.youtube_id.clone();
             id.is_some_and(|id| ids.insert(id))
                 && (!radio || titles.insert(title(track)) || track.kind == Kind::Episode)
         });
-        let new: Vec<_> = new.map(Arc::clone).collect();
-        tracks.extend(new);
+        tracks.append(&mut found);
         if advance { self.step(true) } else { None }
     }
 }
@@ -212,11 +214,11 @@ mod tests {
             ..Default::default()
         })
     }
-    fn search() -> Vec<Arc<SavedTrack>> {
-        vec![
+    fn search() -> Tracks {
+        Arc::new(vec![
             rec("Blinding Lights", "The Weeknd", "J7p4bzqLvCw"),
             rec("Blinding Lights", "Loi", "abcdefghijk"),
-        ]
+        ])
     }
 
     fn answer(
@@ -434,7 +436,7 @@ mod tests {
         let episodes = |range: std::ops::Range<u32>| range.map(episode).collect::<Vec<_>>();
         let list = Follow::List("PLepisodes".into());
         let mut q = QueueSnapshot::default();
-        q.replace(episodes(1..11), 2, list.clone());
+        q.replace(episodes(1..11).into(), 2, list.clone());
         assert_eq!(q.tracks.len(), 10, "the ones before it are still there");
         assert!(q.request_more().is_none() && q.goes_on());
         q.jump(8);
@@ -473,7 +475,7 @@ mod tests {
             common: Arc::default(),
         };
         let mut q = QueueSnapshot::default();
-        q.replace(episodes(1..21), 19, page("a"));
+        q.replace(episodes(1..21).into(), 19, page("a"));
         for (token, range, next) in [("a", 21..41, Some(rest("b"))), ("b", 41..42, None)] {
             let (none, request) = q.request_step(true);
             let request = request.unwrap();

@@ -2,7 +2,8 @@
 
 use anyhow::Result;
 use rustls::ClientConfig;
-use rustls::crypto::ring;
+use rustls::crypto::{CryptoProvider, ring};
+use serde::{Serialize, Serializer};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,10 +29,27 @@ pub(crate) fn nowhere() -> Result<reqwest::Client> {
     Ok(builder()?.proxy(closed).build()?)
 }
 
+/// JSON with a text under each of these names.
+pub(crate) struct Names<'a>(pub &'a [(&'a str, &'a str)]);
+
+impl Serialize for Names<'_> {
+    fn serialize<S: Serializer>(&self, json: S) -> Result<S::Ok, S::Error> {
+        json.collect_map(self.0.iter().copied())
+    }
+}
+
+/// What encrypts all connections. rustls prefers AWS-LC, which is ready for the
+/// quantum computers of the future. That is a second large library in C, next to
+/// this one, which the tunnel needs anyway.
+#[expect(deprecated)]
+pub(crate) fn provider() -> CryptoProvider {
+    ring::default_provider()
+}
+
 /// The same handshake on every platform, so that a check on the PC says what
 /// the phone gets.
 pub(crate) fn tls() -> Result<ClientConfig> {
-    let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider()))
         .with_safe_default_protocol_versions()?;
 
     // The system verifier needs Java classes that the APK does not ship.

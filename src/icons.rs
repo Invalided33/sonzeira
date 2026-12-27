@@ -1,9 +1,8 @@
 //! Phosphor icon constants used across the UI.
 //!
 //! The actual font bytes (`Phosphor.ttf`, regular variant) are bundled in
-//! `theme::install_fonts` and installed as a fallback on the `Proportional`
-//! family. Any `egui::Label` / `RichText` using these `\u{Exxx}` codepoints
-//! will pick glyphs from the Phosphor font automatically.
+//! `theme::install_fonts`. Any text of the app may have these codepoints among
+//! its letters, see `app::words`.
 //!
 //! Codepoints come from the public Phosphor icon set (MIT licensed). We copy
 //! only the constants we reference — adding one is a one-liner, so this file
@@ -14,6 +13,11 @@
 //! in the same text. Another one takes a new cut of the published font with
 //! fontTools. Its left side bearings are all 0 and have to be computed anew, or
 //! the glyphs end up off centre.
+
+/// Whether this is one of them. Unicode leaves these codepoints to everybody.
+pub fn is_icon(letter: char) -> bool {
+    matches!(letter, '\u{E000}'..='\u{F8FF}')
+}
 
 // --- navigation ---------------------------------------------------------
 pub const HOUSE: &str = "\u{E2C2}";
@@ -54,4 +58,5 @@ pub const CIRCLE: &str = "\u{E18A}";
 pub const DOTS_THREE: &str = "\u{E208}";
 pub const X: &str = "\u{E4F6}";
 pub const SHIELD_CHECK: &str = "\u{E40C}";
+pub const TRANSLATE: &str = "\u{E4A2}";
 pub const ARROWS_CLOCKWISE: &str = "\u{E094}";

@@ -1,5 +1,81 @@
 # Novidades
 
+## 0.6.0
+
+- **Atualizar é rápido e traz você de volta ao app.** A versão nova agora é baixada assim
+  que o app a encontra, com 6 MB em vez de 36, e o toque em "Atualizar" só instala. Pelos
+  dados móveis, ela espera o toque. No Windows, a versão nova abre em menos de um segundo.
+  No Android, a primeira autorização não termina mais numa tela de configurações: o app
+  volta sozinho e continua. Só no Android 8, que não o avisa, e no 11, que o encerra nessa
+  hora, você ainda aperta voltar. Quando a troca acaba, ele abre de novo no Android 17 e
+  até o 9. Do 10 ao 16 o sistema não deixa, e um aviso no alto da tela leva de volta com
+  um toque. A passagem da 0.5.0 para esta versão ainda baixa os 36 MB.
+- **Seis idiomas:** português, inglês, espanhol, francês, alemão e italiano. O app segue o
+  do sistema, e o botão ao lado do escudo troca por outro na hora, sem reiniciar. Vale
+  também para a notificação, o menu ao lado do relógio e o que o YouTube responde. Quem
+  usa um idioma que o app não fala agora o vê em inglês.
+- **Atualização que falha diz o motivo**, como falta de espaço ou um bloqueio do celular.
+- **No Windows, fechar a janela não para a música.** O app vai para os ícones ocultos,
+  ao lado do relógio, como o Spotify. Um clique no ícone traz a janela de volta como ela
+  estava. O botão direito mostra os controles e "Sair", que encerra o app. Abrir o
+  programa de novo também traz a janela, em vez de abrir outra cópia.
+- **No Windows, o arquivo do app tem o ícone do Sonzeira.** O Explorer mostrava o de um
+  programa qualquer. As propriedades dele agora também dizem o nome e a versão.
+- **No computador, copiar e colar funciona com os outros programas.** Um nome copiado no
+  navegador entra na busca com Ctrl+V. Antes, o app só colava o que se copiava nele mesmo.
+- **No Android, tocar na notificação abre o app**, no player da música. E a música que
+  começa com o app em segundo plano agora também tem capa na notificação.
+- **No Android, os botões do fone com fio funcionam com o app na tela.** Antes, só
+  funcionavam fora dela. E a tecla de parar, que não fazia nada, agora pausa.
+- **Memória sob medida.** O app desenhava as letras numa figura com a largura que a placa
+  de vídeo aguentasse, e chegava a pedir 10 MB de uma vez no computador e 17 MB no
+  Android. Agora ela começa em meio megabyte e só cresce se uma página precisar. As capas
+  fora de vista ficam compactadas, e a rede só pede memória quando os dados chegam. Num
+  mesmo passeio, o que o app pede para si caiu de 12 para 8 MB no computador e de 14 para
+  9 MB no Android.
+- **Longe dos olhos, o app devolve as figuras.** Minimizado, ao lado do relógio ou em
+  segundo plano no Android, ele solta todas as capas e as abre de novo quando você volta,
+  já no primeiro quadro.
+- **No Windows, a janela é desenhada com DirectX.** Antes era com OpenGL, que pesa mais
+  e que um computador sem o driver da placa nem consegue abrir. A imagem é a mesma. Num
+  computador com uma RTX 5050 e um monitor de 180 Hz, rolar a página ou mexer o mouse
+  sobre ela gasta uns 10% de um processador, e antes passava de 70%. Com uma música
+  tocando e a janela parada, o gasto caiu 38%. A memória do app no Início foi de 137 para
+  100 MB, e não cresce mais a cada música. Se o driver da placa for atualizado ou travar,
+  o app segue aberto e redesenha tudo.
+- **No Android, o app também desenha a própria janela**, com OpenGL ES, que todo celular
+  tem. A imagem é a mesma. Ao sair da tela, ele solta tudo o que o driver de vídeo guarda
+  para ele, e não carrega mais o desenhista do sistema, que não usa. Tocando em segundo
+  plano num emulador, a memória do app caiu de 47 para 41 MB no Android 11 e de 43 para
+  35 MB no 17.
+- **No Android 9, sair do app com a tela em movimento não o encerra mais.** A música
+  parava junto.
+- **No Android, trocar o papel de parede não encerra mais o app.** Desde o Android 12, um
+  papel de parede novo muda as cores do sistema, e quem o troca todo dia ficava sem a
+  música ao voltar para o app. O mesmo valia para o texto em negrito do sistema.
+- **Toques que não dependem do tamanho da biblioteca.** Favoritar uma música ou mexer
+  numa playlist montava o arquivo da biblioteca inteira antes de a tela continuar. Agora
+  isso acontece fora dela, sem copiar a biblioteca.
+- **Listas grandes sem peso.** Buscar nas favoritas ou deixar o player aberto gasta o
+  mesmo com 500 ou com 20 mil músicas guardadas.
+- **Buscas e páginas mais leves.** Ler uma resposta do YouTube leva de um quinto a dois
+  quintos do tempo de antes e pede bem menos memória.
+- **Telas mais leves.** Desenhar uma tela gasta de 7% a 13% menos processador, conforme
+  a tela. No Windows e no Android, transformá-la nos triângulos que a placa de vídeo
+  recebe também leva de um quinto a um terço menos tempo. As medidas são do computador,
+  sem contar a placa.
+- **Tocar com o app aberto gasta menos.** Quase metade das vezes em que a tela era
+  desenhada com uma música tocando, nada nela tinha mudado. E a letra "rolava" sem sair do
+  lugar a cada linha do começo e do fim da música. Num emulador do Android 17, sem
+  ninguém tocar na tela, o app gasta 37% menos processador com a capa à vista e 63% menos
+  no começo de uma letra.
+- **Menos memória no Android** com títulos e letras em chinês, japonês e coreano. O app
+  carregava inteira a fonte do sistema para eles, de uns 20 MB. Agora lê só o que usa.
+- **Bibliotecas na versão mais nova.** Com elas, abrir uma capa leva 27% menos tempo, e
+  decodificar uma música em AAC, 5% menos. Em Opus, que é o formato da maioria, custa o
+  mesmo de antes. Títulos em chinês, japonês e coreano ficam na mesma linha dos outros.
+- Num campo vazio, o cursor não pula mais quando se digita a primeira letra.
+
 ## 0.5.0
 
 - **Tirar de "Continuar ouvindo".** Cada episódio dali tem um X. Ele sai da lista sem

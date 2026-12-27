@@ -7,6 +7,7 @@
 #![warn(clippy::unnecessary_to_owned)]
 
 use esound_rs::http;
+use esound_rs::models::clock;
 use esound_rs::youtube::Innertube;
 
 #[tokio::main]
@@ -23,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
             "{} / {} ({}, {})",
             track.title,
             track.artist,
-            track.duration_label(),
+            clock(track.duration),
             track.youtube_id.as_deref().unwrap_or_default()
         );
     }

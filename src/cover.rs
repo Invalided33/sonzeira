@@ -113,17 +113,17 @@ fn google_length(part: &str) -> Option<(char, f32)> {
 /// Artwork, decoded off the UI thread.
 pub struct Cover {
     pub image: ColorImage,
-    /// As downloaded, for the Android notification.
-    pub bytes: bytes::Bytes,
+    /// As it arrived.
+    pub file: bytes::Bytes,
     pub tint: Color32,
 }
 
 impl Cover {
     /// `None` if it is not a picture.
-    pub fn decode(bytes: bytes::Bytes) -> Option<Self> {
-        let image = decode_jpeg(&bytes).or_else(|| decode_any(&bytes))?;
+    pub fn decode(file: bytes::Bytes) -> Option<Self> {
+        let image = decode_jpeg(&file).or_else(|| decode_any(&file))?;
         let tint = tint(&image);
-        Some(Self { image, bytes, tint })
+        Some(Self { image, file, tint })
     }
 }
 
@@ -160,13 +160,14 @@ pub fn tint(cover: &ColorImage) -> Color32 {
     // show faces, whose large and pale areas would win otherwise.
     const HUES: usize = 24;
     let mut hues = [f32x4::splat(0.0); HUES];
-    let step = (cover.pixels.len() / 4096).max(1);
-    let samples = cover.pixels.len().div_ceil(step);
+    let cover = cover.pixels();
+    let step = (cover.len() / 4096).max(1);
+    let samples = cover.len().div_ceil(step);
     let linear = &*LINEAR;
     for start in (0..samples).step_by(8) {
         // Black ones after the end of the picture count for nothing.
         let pixels: [_; 8] = std::array::from_fn(|i| {
-            let pixel = cover.pixels.get((start + i) * step);
+            let pixel = cover.get((start + i) * step);
             pixel.map_or([0.0; 3], |p| {
                 [p.r(), p.g(), p.b()].map(|v| linear[usize::from(v)])
             })
@@ -301,8 +302,9 @@ mod tests {
     fn plain_tint(cover: &ColorImage) -> Color32 {
         const HUES: usize = 24;
         let mut hues = [[0.0f32; 4]; HUES];
-        let step = (cover.pixels.len() / 4096).max(1);
-        for &pixel in cover.pixels.iter().step_by(step) {
+        let cover = cover.pixels();
+        let step = (cover.len() / 4096).max(1);
+        for &pixel in cover.iter().step_by(step) {
             let hsva = egui::epaint::Hsva::from(pixel);
             let vivid = hsva.s * hsva.s * hsva.v.sqrt();
             let color = Rgba::from(pixel);
@@ -319,7 +321,7 @@ mod tests {
             .map(around)
             .max_by(|a: &[f32; 4], b| a[3].total_cmp(&b[3]))
             .unwrap_or_default();
-        let samples = cover.pixels.len().div_ceil(step) as f32;
+        let samples = cover.len().div_ceil(step) as f32;
         if weight < samples * 0.01 {
             return theme::BG_ELEV;
         }
@@ -391,7 +393,7 @@ mod tests {
     fn covers_of_any_kind_have_the_right_pixels() {
         use image::{DynamicImage, ImageFormat, RgbImage};
         let picture = picture(75);
-        let rgb = picture.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b()]);
+        let rgb = picture.pixels().iter().flat_map(|p| [p.r(), p.g(), p.b()]);
         let color = DynamicImage::from(RgbImage::from_raw(75, 75, rgb.collect()).unwrap());
         let grey = DynamicImage::from(color.to_luma8());
         for (image, format, tolerance) in [
@@ -405,8 +407,8 @@ mod tests {
             // What another decoder makes of the same file.
             let expected = image::load_from_memory(&bytes).unwrap().into_rgba8();
             let cover = Cover::decode(bytes.clone()).unwrap();
-            assert_eq!((cover.image.size, &cover.bytes), ([75, 75], &bytes));
-            for (pixel, expected) in cover.image.pixels.iter().zip(expected.pixels()) {
+            assert_eq!((cover.image.resolution(), &cover.file), ([75, 75], &bytes));
+            for (pixel, expected) in cover.image.pixels().iter().zip(expected.pixels()) {
                 let [r, g, b, a] = expected.0;
                 let expected = Color32::from_rgba_premultiplied(r, g, b, a);
                 assert!(distance(*pixel, expected) <= tolerance, "{format:?}");

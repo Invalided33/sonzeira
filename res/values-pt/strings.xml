@@ -1,0 +1,7 @@
+<resources>
+    <string name="updates">Atualizações</string>
+    <string name="update_allow">Ligue esta opção para o Sonzeira poder se atualizar.</string>
+    <string name="update_allow_and_return">Ligue esta opção e volte ao Sonzeira para continuar.</string>
+    <string name="update_done">Atualização instalada</string>
+    <string name="update_open">Toque para voltar ao app.</string>
+</resources>

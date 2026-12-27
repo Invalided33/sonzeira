@@ -4,16 +4,20 @@
 //! file is only compiled on `target_os = "android"`.
 
 use super::{MediaEvent, Snapshot};
+use crate::language::{Phrase, say};
+use crate::models::Text;
 
 use anyhow::{Context, Result};
 use jni::errors::Error as JniError;
-use jni::objects::{JObject, JValue};
+use jni::objects::{JObject, JString, JValue};
 use jni::refs::Global;
 use jni::{Env, jni_sig, jni_str};
 use jni_min_helper::{BroadcastReceiver, jni_with_env};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
+use winit::event::KeyEvent;
+use winit::keyboard::{Key, NamedKey};
 
 /// Our standard global-ref shape. `Global` doesn't implement `Clone`,
 /// so sharing one across threads means wrapping in `Arc`.
@@ -29,7 +33,6 @@ const ACTION_NEXT: &str = "com.esound.rs.action.NEXT";
 const ACTION_PREV: &str = "com.esound.rs.action.PREV";
 
 const CHANNEL_ID: &str = "esound.playback";
-const CHANNEL_NAME: &str = "Playback";
 const NOTIFICATION_ID: i32 = 1337;
 
 // ------------------------------------------------------------------------
@@ -134,6 +137,13 @@ pub fn init() -> Result<()> {
             // deliver taps to the same Rust closure that catches the
             // notification action buttons.
             wire_media_buttons(env, &ctx, &session)?;
+            let tap = show_player(env)?;
+            env.call_method(
+                &session,
+                jni_str!("setSessionActivity"),
+                jni_sig!("(Landroid/app/PendingIntent;)V"),
+                &[JValue::Object(&tap)],
+            )?;
             let session_global = Arc::new(env.new_global_ref(session)?);
 
             let receiver = build_receiver(tx.clone())?;
@@ -226,7 +236,26 @@ pub fn request_notification_permission() {
     });
 }
 
-pub fn set_state(snap: Snapshot) {
+/// Without one, the UI sleeps.
+pub(crate) fn has_window() -> bool {
+    let app = crate::ANDROID_APP.get();
+    app.is_some_and(|app| app.native_window().is_some())
+}
+
+/// The picture of this song has arrived.
+pub(crate) fn set_cover(track: u64, file: bytes::Bytes) {
+    let (Some(state), Some(remote)) = (STATE.get(), PLAYER_REMOTE.get()) else {
+        return;
+    };
+    let last = state.lock().unwrap().last.clone();
+    if let Some(mut snap) = last.filter(|snap| snap.track.id == track) {
+        snap.position_ms = remote.position().as_millis() as u64;
+        snap.playing = !remote.is_paused();
+        set_state(snap.with_cover(Some(file)));
+    }
+}
+
+pub fn set_state(mut snap: Snapshot) {
     let Some(state) = STATE.get() else {
         return;
     };
@@ -234,6 +263,13 @@ pub fn set_state(snap: Snapshot) {
     let Some((session, notif_mgr)) = guard.objects() else {
         return;
     };
+    // Not everybody who tells about a song has its picture.
+    if let Some(last) = guard.last.as_ref()
+        && last.track.id == snap.track.id
+        && snap.cover_bytes.is_none()
+    {
+        snap.cover_bytes.clone_from(&last.cover_bytes);
+    }
     if guard.service_running && guard.last.as_ref() == Some(&snap) {
         return;
     }
@@ -391,6 +427,29 @@ fn get_activity<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, JniError> {
     env.new_local_ref(activity)
 }
 
+/// What a tap on the notification does, see `EsoundActivity.java`.
+fn show_player<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, JniError> {
+    let activity = get_activity(env)?;
+    env.call_method(
+        &activity,
+        jni_str!("showPlayer"),
+        jni_sig!("()Landroid/app/PendingIntent;"),
+        &[],
+    )?
+    .l()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_esound_rs_EsoundActivity_onShowPlayer(
+    _env: *mut jni::sys::JNIEnv,
+    _cls: jni::sys::jclass,
+) {
+    send_event(MediaEvent::Show);
+    if let Some(ctx) = CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
 pub fn move_to_background() {
     if let Err(e) = jni_with_env(|env| -> Result<(), JniError> {
         let activity = get_activity(env)?;
@@ -460,6 +519,36 @@ pub(crate) fn install_update(path: &std::path::Path) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("installUpdate: {e:?}"))
 }
 
+/// Ask the activity what can be answered with yes or no.
+fn ask(question: &jni::strings::JNIStr) -> bool {
+    jni_with_env(|env| -> Result<bool, JniError> {
+        let activity = get_activity(env)?;
+        env.call_method(&activity, question, jni_sig!("()Z"), &[])?
+            .z()
+    })
+    .inspect_err(|e| log::warn!("{question:?} {e:?}"))
+    .unwrap_or_default()
+}
+
+pub(crate) fn is_network_metered() -> bool {
+    ask(jni_str!("isNetworkMetered"))
+}
+
+pub(crate) fn goes_on_updating() -> bool {
+    ask(jni_str!("goesOnUpdating"))
+}
+
+/// Android ends the app for an update. How the listener gets back into it.
+pub(crate) fn way_back() -> Phrase {
+    if ask(jni_str!("returnsByItself")) {
+        |say| say.comes_back
+    } else if ask(jni_str!("canNotify")) {
+        |say| say.comes_back_by_notice
+    } else {
+        |say| say.comes_back_by_hand
+    }
+}
+
 /// The installer's answer, see `EsoundActivity.java`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_esound_rs_EsoundActivity_onInstallResult(
@@ -486,6 +575,41 @@ pub extern "system" fn Java_com_esound_rs_EsoundActivity_onKeyboardChanged(
     // Nothing else wakes the window for this.
     if let Some(ctx) = CTX.get() {
         ctx.request_repaint();
+    }
+}
+
+/// Give the keys of a headset back to Android. While the app is in front, winit
+/// takes every key but those for the volume, and the button on the cable would
+/// do nothing.
+pub(crate) fn press(key: &KeyEvent) {
+    let Key::Named(name) = key.logical_key else {
+        return;
+    };
+    // As in `android.view.KeyEvent`.
+    let code = match name {
+        NamedKey::HeadsetHook => 79,
+        NamedKey::MediaPlayPause => 85,
+        NamedKey::MediaStop => 86,
+        NamedKey::MediaTrackNext => 87,
+        NamedKey::MediaTrackPrevious => 88,
+        NamedKey::MediaPlay => 126,
+        NamedKey::MediaPause => 127,
+        _ => return,
+    };
+    if !key.state.is_pressed() || key.repeat {
+        return;
+    }
+    if let Err(e) = jni_with_env(|env| -> Result<(), JniError> {
+        let activity = get_activity(env)?;
+        env.call_method(
+            &activity,
+            jni_str!("pressMediaKey"),
+            jni_sig!("(I)V"),
+            &[JValue::Int(code)],
+        )?;
+        Ok(())
+    }) {
+        log::warn!("pressMediaKey: {e:?}");
     }
 }
 
@@ -534,9 +658,59 @@ pub extern "system" fn Java_com_esound_rs_EsoundActivity_onAudioFocusChanged(
     }
 }
 
+/// The first language in the settings, also if it has changed since the app
+/// started. What native code gets to see stays as it was then.
+pub(crate) fn system_language() -> Option<Text> {
+    jni_with_env(|env| -> Result<Text, JniError> {
+        let locale = env
+            .call_static_method(
+                jni_str!("java/util/Locale"),
+                jni_str!("getDefault"),
+                jni_sig!("()Ljava/util/Locale;"),
+                &[],
+            )?
+            .l()?;
+        let language = env
+            .call_method(
+                &locale,
+                jni_str!("getLanguage"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        let language = env.cast_local::<JString>(language)?;
+        Ok(language.try_to_string(env)?.into())
+    })
+    .inspect_err(|e| log::warn!("the language of the system: {e:?}"))
+    .ok()
+    .filter(|language: &Text| !language.is_empty())
+}
+
+/// Android keeps the name of the channel and the notification, which are still
+/// in the language that the app has spoken until now.
+pub fn follow_language() {
+    let Some(state) = STATE.get() else {
+        return;
+    };
+    let named = jni_with_env(|env| -> Result<(), JniError> {
+        let context = get_context(env)?;
+        create_notification_channel(env, &context)
+    });
+    if let Err(e) = named {
+        log::warn!("media_session: the channel keeps its name: {e:?}");
+    }
+    // Without the last one, all of it is new.
+    let mut guard = state.lock().unwrap();
+    let shown = guard.last.take().filter(|_| guard.service_running);
+    drop(guard);
+    if let Some(shown) = shown {
+        set_state(shown);
+    }
+}
+
 fn create_notification_channel(env: &mut Env, context: &JObject) -> Result<(), JniError> {
     let id = env.new_string(CHANNEL_ID)?;
-    let name = env.new_string(CHANNEL_NAME)?;
+    let name = env.new_string(say().playback)?;
     let channel_cls = env.find_class(jni_str!("android/app/NotificationChannel"))?;
     let channel = env.new_object(
         &channel_cls,
@@ -869,6 +1043,8 @@ fn build_receiver(tx: Sender<MediaEvent>) -> Result<BroadcastReceiver, JniError>
                         cb();
                     }
                 }
+                // Android opens the activity for this one.
+                MediaEvent::Show => {}
             }
             let _ = tx.send(ev);
             // Kick the UI loop so next/previous (which still need
@@ -1119,16 +1295,14 @@ fn put_string(
 
 // ---- playback state ----
 
-const ACT_PLAY: i64 = 1 << 2;
+// Android calls `MediaSessionCallback` only for what is listed here.
+const ACT_STOP: i64 = 1;
 const ACT_PAUSE: i64 = 1 << 1;
-const ACT_PLAY_PAUSE: i64 = 1 << 9;
-const ACT_SKIP_NEXT: i64 = 1 << 5;
+const ACT_PLAY: i64 = 1 << 2;
 const ACT_SKIP_PREV: i64 = 1 << 4;
-// Advertising ACTION_SEEK_TO lets the system UI render the slider as
-// draggable. We don't bind a MediaSession.Callback yet, so drags from
-// the notification shade won't actually commit. The in-app scrub bar
-// is the functional seek path for now.
+const ACT_SKIP_NEXT: i64 = 1 << 5;
 const ACT_SEEK_TO: i64 = 1 << 8;
+const ACT_PLAY_PAUSE: i64 = 1 << 9;
 
 const STATE_PAUSED: i32 = 2;
 const STATE_PLAYING: i32 = 3;
@@ -1141,8 +1315,13 @@ fn push_playback_state(
     let builder_cls = env.find_class(jni_str!("android/media/session/PlaybackState$Builder"))?;
     let builder = env.new_object(&builder_cls, jni_sig!("()V"), &[])?;
 
-    let actions =
-        ACT_PLAY | ACT_PAUSE | ACT_PLAY_PAUSE | ACT_SKIP_NEXT | ACT_SKIP_PREV | ACT_SEEK_TO;
+    let actions = ACT_STOP
+        | ACT_PAUSE
+        | ACT_PLAY
+        | ACT_SKIP_PREV
+        | ACT_SKIP_NEXT
+        | ACT_SEEK_TO
+        | ACT_PLAY_PAUSE;
     env.call_method(
         &builder,
         jni_str!("setActions"),
@@ -1231,6 +1410,13 @@ fn build_notification<'a>(
         jni_sig!("(I)Landroid/app/Notification$Builder;"),
         &[JValue::Int(small_icon)],
     )?;
+    let tap = show_player(env)?;
+    env.call_method(
+        &builder,
+        jni_str!("setContentIntent"),
+        jni_sig!("(Landroid/app/PendingIntent;)Landroid/app/Notification$Builder;"),
+        &[JValue::Object(&tap)],
+    )?;
     chain_set_bool(env, &builder, jni_str!("setOnlyAlertOnce"), true)?;
     chain_set_bool(env, &builder, jni_str!("setOngoing"), snap.playing)?;
     chain_set_bool(env, &builder, jni_str!("setShowWhen"), false)?;
@@ -1240,7 +1426,7 @@ fn build_notification<'a>(
         &context,
         &builder,
         "ic_media_previous",
-        "Previous",
+        say().previous,
         ACTION_PREV,
     )?;
     if snap.playing {
@@ -1249,7 +1435,7 @@ fn build_notification<'a>(
             &context,
             &builder,
             "ic_media_pause",
-            "Pause",
+            say().pause,
             ACTION_PAUSE,
         )?;
     } else {
@@ -1258,7 +1444,7 @@ fn build_notification<'a>(
             &context,
             &builder,
             "ic_media_play",
-            "Play",
+            say().play,
             ACTION_PLAY,
         )?;
     }
@@ -1267,7 +1453,7 @@ fn build_notification<'a>(
         &context,
         &builder,
         "ic_media_next",
-        "Next",
+        say().next,
         ACTION_NEXT,
     )?;
 

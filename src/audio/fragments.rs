@@ -1,10 +1,10 @@
 //! MP4 the way YouTube sends AAC: an index, and then fragments of some ten
 //! seconds that each describe their own packets.
 //!
-//! In a file that it can go back in, symphonia visits all fragments before the
-//! first sound. For a stream, that means the whole download. Where it cannot go
-//! back, it takes them as they come. So this shows it a file that begins with
-//! the fragment to play, and a seek opens the file once more at another one.
+//! Symphonia does not use the index. To seek, it visits every fragment on the
+//! way, and a stream would have to get something of each. So this shows it a
+//! file that begins with the fragment to play and does not go back, and a seek
+//! opens the file once more at another one.
 
 use crate::source::GrowingReader;
 use std::io::{self, Read, Seek, SeekFrom};

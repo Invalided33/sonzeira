@@ -12,12 +12,15 @@
 #   - JDK 17 (any vendor) under %JAVA_HOME%
 #   - CMake  (ships with VS BuildTools or install standalone)
 #   - Ninja  (drop-in binary; cmake-rs defaults to MSBuild without it)
+#   - cargo-apk2 1.4 or later (`cargo install cargo-apk2`)
 #
 # Running:
 #   bash scripts/build-android.sh
 #
 # The resulting APK lands in
 #   target/release/apk/esound-rs.apk
+# and what the updates are made of, with the library for one processor only, in
+#   target/release/apk/esound-rs-aarch64.apk and esound-rs-x86_64.apk
 #
 # Signing: Android only updates an app with one signed by the same key. The key
 # and its password are not in the repository. `signing.env` names them:
@@ -26,6 +29,12 @@
 # Without that file, the script creates a key for this copy of the project.
 
 set -euo pipefail
+
+# Older versions make a manifest of their own without a word.
+apk2="$(cargo apk2 --version | awk '{print $NF}')"
+if [[ "$(printf '1.4.0\n%s\n' "$apk2" | sort -V | head -n 1)" != 1.4.0 ]]; then
+    echo "ERROR: cargo-apk2 $apk2 is too old, run 'cargo install cargo-apk2'"; exit 1
+fi
 
 # --- toolchain locations -------------------------------------------------
 #
@@ -102,6 +111,19 @@ export ANDROID_PLATFORM="$api"
 # cargo-apk2's own invocation of cargo build.
 export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 
+# --- manifest -----------------------------------------------------------
+
+# Only Cargo.toml has the versions. Android compares the number, which goes on
+# from what cargo-apk2 gave to the versions before 0.6.0.
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+IFS=. read -r major minor patch <<< "$version"
+mkdir -p target
+sed -e "s/\${versionName}/$version/" \
+    -e "s/\${versionCode}/$((1 << 24 | major << 16 | minor << 8 | patch))/" \
+    -e "s/\${minSdkVersion}/$api/" \
+    -e "s/\${targetSdkVersion}/$(sed -n 's/^target_sdk_version = //p' Cargo.toml)/" \
+    AndroidManifest.xml > target/AndroidManifest.xml
+
 # --- build --------------------------------------------------------------
 
 # Installs the toolchain of rust-toolchain.toml as well, if it is not there yet.
@@ -132,7 +154,8 @@ rm -f -- target/release/apk/classes/com/esound/rs/*.class
 
 # Package the resulting libraries into a signed APK. This step
 # itself only touches Rust artifacts already on disk; no new C code
-# gets compiled here.
+# gets compiled here. It warns that Cargo.toml has no activities, because
+# it does not look into the manifest.
 ANDROID_ABI=arm64-v8a cargo apk2 build --lib --release
 
 # --- 16 KB page-size post-processing -------------------------------
@@ -152,19 +175,35 @@ ANDROID_ABI=arm64-v8a cargo apk2 build --lib --release
 # keystore. This is the exact pattern the Android build-tools docs
 # recommend for 16 KB readiness.
 
-APK_IN="target/release/apk/esound-rs.apk"
-APK_WORK="target/release/apk/esound-rs.unaligned.apk"
-APK_OUT="target/release/apk/esound-rs.apk"
+APK="target/release/apk/esound-rs"
 
-# Step 1: rebuild the zip with .so entries stored (no deflate).
-# zipalign's `-p` + `-P 16` page-aligns uncompressed .so entries
-# but doesn't change compressed → stored. Do that with python.
-python - <<'PY'
-import zipfile, shutil, os
-src = "target/release/apk/esound-rs.apk"
-dst = "target/release/apk/esound-rs.rezip.apk"
+ZIPALIGN="$(newest "$sdk"/build-tools/*/zipalign$exe)"
+if [ -z "$ZIPALIGN" ]; then
+    echo "ERROR: zipalign not found — install Android build-tools 35+"
+    exit 1
+fi
+APKSIGNER="$(newest "$sdk"/build-tools/*/apksigner$bat)"
+if [ -z "$APKSIGNER" ]; then
+    echo "ERROR: apksigner not found — install Android build-tools 35+"
+    exit 1
+fi
+
+# finish_apk OUT ABI... : an APK from what cargo-apk2 made, with the libraries
+# for these processors.
+finish_apk() {
+    local out="$1"; shift
+
+    # Step 1: rebuild the zip with .so entries stored (no deflate).
+    # zipalign's `-p` + `-P 16` page-aligns uncompressed .so entries
+    # but doesn't change compressed → stored. Do that with python.
+    python - "$APK.packaged.apk" "$out.unaligned.apk" "$@" <<'PY'
+import sys, zipfile
+src, dst, *abis = sys.argv[1:]
 with zipfile.ZipFile(src) as zi, zipfile.ZipFile(dst, "w") as zo:
     for info in zi.infolist():
+        folder, _, rest = info.filename.partition("/")
+        if folder == "lib" and rest.split("/")[0] not in abis:
+            continue
         data = zi.read(info.filename)
         new_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
         new_info.external_attr = info.external_attr
@@ -176,39 +215,34 @@ with zipfile.ZipFile(src) as zi, zipfile.ZipFile(dst, "w") as zo:
         else:
             new_info.compress_type = info.compress_type
         zo.writestr(new_info, data)
-shutil.move(dst, src)
 PY
 
-# Step 2: zipalign with -P 16 so uncompressed .so offsets land on
-# 16 KB boundaries. This also handles the regular 4-byte entry
-# alignment zipalign has always done.
-ZIPALIGN="$(newest "$sdk"/build-tools/*/zipalign$exe)"
-if [ -z "$ZIPALIGN" ]; then
-    echo "ERROR: zipalign not found — install Android build-tools 35+"
-    exit 1
-fi
-mv "$APK_OUT" "$APK_WORK"
-# `-P 16` implies `-p` with 16 KB page alignment for uncompressed
-# .so entries; `-p` and `-P` are mutually exclusive. `4` is the
-# minimum alignment for every other zip entry.
-"$ZIPALIGN" -f -v -P 16 4 "$APK_WORK" "$APK_OUT" 2>&1 | tail -n 3
-rm -f "$APK_WORK"
+    # Step 2: zipalign with -P 16 so uncompressed .so offsets land on
+    # 16 KB boundaries. This also handles the regular 4-byte entry
+    # alignment zipalign has always done.
+    # `-P 16` implies `-p` with 16 KB page alignment for uncompressed
+    # .so entries; `-p` and `-P` are mutually exclusive. `4` is the
+    # minimum alignment for every other zip entry.
+    "$ZIPALIGN" -f -v -P 16 4 "$out.unaligned.apk" "$out" 2>&1 | tail -n 3
+    rm -f "$out.unaligned.apk"
 
-# Step 3: re-sign with the release keystore the build was signed
-# with originally. `apksigner` understands the zipalign-first
-# convention; `jarsigner` would mis-align the zip.
-APKSIGNER="$(newest "$sdk"/build-tools/*/apksigner$bat)"
-if [ -z "$APKSIGNER" ]; then
-    echo "ERROR: apksigner not found — install Android build-tools 35+"
-    exit 1
-fi
-"$APKSIGNER" sign \
-    --ks "$CARGO_APK_RELEASE_KEYSTORE" \
-    --ks-pass env:CARGO_APK_RELEASE_KEYSTORE_PASSWORD \
-    --key-pass env:CARGO_APK_RELEASE_KEYSTORE_PASSWORD \
-    --v2-signing-enabled true \
-    --v3-signing-enabled true \
-    "$APK_OUT" 2>&1 | tail -n 3
+    # Step 3: re-sign with the release keystore the build was signed
+    # with originally. `apksigner` understands the zipalign-first
+    # convention; `jarsigner` would mis-align the zip.
+    "$APKSIGNER" sign \
+        --ks "$CARGO_APK_RELEASE_KEYSTORE" \
+        --ks-pass env:CARGO_APK_RELEASE_KEYSTORE_PASSWORD \
+        --key-pass env:CARGO_APK_RELEASE_KEYSTORE_PASSWORD \
+        --v2-signing-enabled true \
+        --v3-signing-enabled true \
+        "$out" 2>&1 | tail -n 3
+}
+
+mv "$APK.apk" "$APK.packaged.apk"
+finish_apk "$APK-aarch64.apk" arm64-v8a
+finish_apk "$APK-x86_64.apk" x86_64
+finish_apk "$APK.apk" arm64-v8a x86_64
+rm -f "$APK.packaged.apk"
 
 echo
-echo "APK built at target/release/apk/esound-rs.apk (16 KB page compatible)"
+echo "APK built at $APK.apk (16 KB page compatible)"

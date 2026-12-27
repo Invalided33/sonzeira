@@ -8,7 +8,7 @@
 #![warn(clippy::clone_on_ref_ptr)]
 #![warn(clippy::unnecessary_to_owned)]
 
-fn main() -> eframe::Result {
+fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     esound_rs::run()
 }

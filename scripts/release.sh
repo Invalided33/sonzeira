@@ -34,14 +34,44 @@ if [[ "${OS:-}" == Windows_NT ]]; then
     cp target/release/esound-rs.exe dist/Sonzeira-windows-x64.exe
 fi
 
-VERSION="$version" python - <<'PY'
-import hashlib, json, os, pathlib
-files = {
-    path.name: {"size": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-    for path in sorted(pathlib.Path("dist").iterdir())
+# What the update button fetches: packed, and nothing that only other devices
+# need. The names end with what Rust calls the system and the processor.
+updates=target/release/updates
+rm -rf "$updates" && mkdir "$updates"
+for arch in aarch64 x86_64; do
+    cp "target/release/apk/esound-rs-$arch.apk" "$updates/update-android-$arch"
+done
+if [[ "${OS:-}" == Windows_NT ]]; then
+    cp dist/Sonzeira-windows-x64.exe "$updates/update-windows-x86_64"
+fi
+jobs=()
+for file in "$updates"/*; do
+    cargo -Zscript run --quiet --release --manifest-path scripts/pack.rs -- \
+        "$file" "dist/${file##*/}.br" &
+    jobs+=($!)
+done
+for job in "${jobs[@]}"; do wait "$job"; done
+
+VERSION="$version" python - "$updates" <<'PY'
+import hashlib, json, os, pathlib, sys
+dist = pathlib.Path("dist")
+def about(path, **size):
+    return {**size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+latest = {
+    "version": os.environ["VERSION"],
+    # Versions before 0.6.0 look for these.
+    "files": {
+        path.name: about(path, size=path.stat().st_size)
+        for path in sorted(dist.glob("Sonzeira*"))
+    },
+    "updates": {
+        f"{path.name}.br": about(
+            path, size=(dist / f"{path.name}.br").stat().st_size, unpacked=path.stat().st_size
+        )
+        for path in sorted(pathlib.Path(sys.argv[1]).iterdir())
+    },
 }
-latest = {"version": os.environ["VERSION"], "files": files}
-pathlib.Path("dist/latest.json").write_text(json.dumps(latest, indent=2) + "\n")
+(dist / "latest.json").write_text(json.dumps(latest, indent=2) + "\n")
 PY
 cat dist/latest.json
 
